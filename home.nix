@@ -22543,6 +22543,15 @@ in
         transformOrigin: Item.Bottom
         scale: anim === "pop" ? 0.86 + 0.14 * openness : 1
 
+        // ── its shadow (neumorphic shading, Settings → Style → Shading) ──
+        // As far off and as soft as the cards' (NeuShadow.qml), from its full size (not
+        // the size it's sliding through), so everything looks lit by the same light.
+        readonly property bool shaded: Settings.v.shading === "neumorphic" && !detached
+        readonly property real neuDepth: Settings.v.neuAuto ? Math.max(5, Math.min(10, Math.min(shownWidth, shownHeight) / 6)) : Settings.v.neuDistance
+        readonly property real neuBlur: neuDepth * (Settings.v.neuAuto ? 2.4 : Settings.v.neuSoft)
+        // how far past it the shadow reaches: the window around it leaves this much room
+        readonly property real shadowRoom: shaded ? Math.ceil(neuDepth + neuBlur) : 0
+
         // 0 = closed (flat in the edge), 1 = all the way up
         property real openness: 0
         visible: openness > 0
@@ -22619,26 +22628,36 @@ in
         Shape {
             id: shape
             visible: !pop.detached
-            anchors.fill: parent
+            // the panel, and `past` px more off-screen below the edge (for the shadow,
+            // below); edge is where the screen's edge is in here
+            width: pop.width
+            height: pop.height + past
+            readonly property real edge: pop.height
             preferredRendererType: Shape.CurveRenderer
-            // neumorphic shading (Settings → Style): a tight dark shadow toward the
-            // bottom right, like Glass.qml (one shadow: the shape has curves Glass can't do)
-            layer.enabled: Settings.v.shading === "neumorphic" && height > 2
+            // Neumorphic shading: its shadow. MultiEffect, not RectangularShadow like the
+            // cards, because of the curves; its blur is about 1.7 times weaker than
+            // RectangularShadow's for the same number, and its shadow a little darker, so
+            // both are scaled to come out like the cards' (measured against each other).
+            // The shape carries on past the screen's edge (the second path, off-screen),
+            // so that's in the shadow too, and where the shadow is moved
+            // along the edge it still meets the edge, instead of a curve's shadow ending
+            // in a hook just off it.
+            layer.enabled: pop.shaded && pop.height > 2
             layer.effect: MultiEffect {
                 shadowEnabled: true
-                // (Settings → Style → Shading: distance, blur, strength, light)
-                shadowColor: Qt.rgba(0, 0, 0, Math.min(1, 1.5 * Settings.v.neuIntensity))
-                // tied to the distance, like NeuShadow.qml
-                shadowBlur: Math.min(1, (Settings.v.neuAuto ? 4 * 2.4 : Settings.v.neuDistance * Settings.v.neuSoft) / 32)
-                blurMax: 32
-                shadowHorizontalOffset: (Settings.v.neuLight.endsWith("left") ? 1 : -1) * (Settings.v.neuAuto ? 4 : Settings.v.neuDistance)
-                shadowVerticalOffset: (Settings.v.neuLight.startsWith("top") ? 1 : -1) * (Settings.v.neuAuto ? 4 : Settings.v.neuDistance)
+                shadowColor: Qt.rgba(0, 0, 0, Math.min(1, 1.06 * Settings.v.neuIntensity))
+                blurMax: 64
+                shadowBlur: Math.min(1, 1.7 * pop.neuBlur / 64)
+                shadowHorizontalOffset: (Settings.v.neuLight.endsWith("left") ? 1 : -1) * pop.neuDepth
+                shadowVerticalOffset: (Settings.v.neuLight.startsWith("top") ? 1 : -1) * pop.neuDepth
                 autoPaddingEnabled: true
             }
+            // how far it carries on past the edge (off-screen): past where the shadow reaches
+            readonly property real past: pop.shaded ? pop.shadowRoom + 2 : 0
 
             // the curves can't be bigger than half the height, so they grow in while opening
-            readonly property real c: Math.min(pop.curve, height / 2)
-            readonly property real r: Math.min(pop.cornerRadius, height / 2)
+            readonly property real c: Math.min(pop.curve, pop.height / 2)
+            readonly property real r: Math.min(pop.cornerRadius, pop.height / 2)
             readonly property real boxLeft: pop.curve
             readonly property real boxRight: width - pop.curve
 
@@ -22651,11 +22670,11 @@ in
 
                 // on the edge, left of the box; around clockwise
                 startX: shape.boxLeft - shape.c
-                startY: shape.height
+                startY: shape.edge
                 // bottom-left curve, up into the box's left side
                 PathArc {
                     x: shape.boxLeft
-                    y: shape.height - shape.c
+                    y: shape.edge - shape.c
                     radiusX: shape.c
                     radiusY: shape.c
                     direction: PathArc.Counterclockwise
@@ -22684,15 +22703,36 @@ in
                 }
                 PathLine {
                     x: shape.boxRight
-                    y: shape.height - shape.c
+                    y: shape.edge - shape.c
                 }
                 // bottom-right curve, back out onto the edge
                 PathArc {
                     x: shape.boxRight + shape.c
-                    y: shape.height
+                    y: shape.edge
                     radiusX: shape.c
                     radiusY: shape.c
                     direction: PathArc.Counterclockwise
+                }
+            }
+            // past the screen's edge, for the shadow (see above): from the left curve's
+            // end to the right one's, off-screen below
+            ShapePath {
+                fillColor: pop.shaded ? Theme.glass : "transparent"
+                strokeColor: "transparent"
+                strokeWidth: 0
+                startX: shape.boxLeft - shape.c
+                startY: shape.edge
+                PathLine {
+                    x: shape.boxLeft - shape.c
+                    y: shape.edge + shape.past
+                }
+                PathLine {
+                    x: shape.boxRight + shape.c
+                    y: shape.edge + shape.past
+                }
+                PathLine {
+                    x: shape.boxRight + shape.c
+                    y: shape.edge
                 }
             }
         }
@@ -22768,6 +22808,15 @@ in
         opacity: anim === "slide" ? 1 : openness
         transformOrigin: Item.Left
         scale: anim === "pop" ? 0.86 + 0.14 * openness : 1
+
+        // ── its shadow (neumorphic shading, Settings → Style → Shading) ──
+        // As far off and as soft as the cards' (NeuShadow.qml), from its full size (not
+        // the size it's sliding through), so everything looks lit by the same light.
+        readonly property bool shaded: Settings.v.shading === "neumorphic" && !detached
+        readonly property real neuDepth: Settings.v.neuAuto ? Math.max(5, Math.min(10, Math.min(shownWidth, shownHeight) / 6)) : Settings.v.neuDistance
+        readonly property real neuBlur: neuDepth * (Settings.v.neuAuto ? 2.4 : Settings.v.neuSoft)
+        // how far past it the shadow reaches: the window around it leaves this much room
+        readonly property real shadowRoom: shaded ? Math.ceil(neuDepth + neuBlur) : 0
 
         // 0 = closed (flat in the edge), 1 = all the way out
         property real openness: 0
@@ -22846,26 +22895,37 @@ in
         Shape {
             id: shape
             visible: !pop.detached
-            anchors.fill: parent
+            // the panel, and `past` px more off-screen to the left of the edge (for the
+            // shadow, below); ox is where the screen's edge is in here
+            x: -past
+            width: pop.width + past
+            height: pop.height
+            readonly property real ox: past
             preferredRendererType: Shape.CurveRenderer
-            // neumorphic shading (Settings → Style): a tight dark shadow toward the
-            // bottom right, like Glass.qml (one shadow: the shape has curves Glass can't do)
-            layer.enabled: Settings.v.shading === "neumorphic" && height > 2
+            // Neumorphic shading: its shadow. MultiEffect, not RectangularShadow like the
+            // cards, because of the curves; its blur is about 1.7 times weaker than
+            // RectangularShadow's for the same number, and its shadow a little darker, so
+            // both are scaled to come out like the cards' (measured against each other).
+            // The shape carries on past the screen's edge (the second path, off-screen),
+            // so that's in the shadow too, and where the shadow is moved
+            // along the edge it still meets the edge, instead of the bottom curve's
+            // shadow ending in a hook just off it.
+            layer.enabled: pop.shaded && pop.width > 2
             layer.effect: MultiEffect {
                 shadowEnabled: true
-                // (Settings → Style → Shading: distance, blur, strength, light)
-                shadowColor: Qt.rgba(0, 0, 0, Math.min(1, 1.5 * Settings.v.neuIntensity))
-                // tied to the distance, like NeuShadow.qml
-                shadowBlur: Math.min(1, (Settings.v.neuAuto ? 4 * 2.4 : Settings.v.neuDistance * Settings.v.neuSoft) / 32)
-                blurMax: 32
-                shadowHorizontalOffset: (Settings.v.neuLight.endsWith("left") ? 1 : -1) * (Settings.v.neuAuto ? 4 : Settings.v.neuDistance)
-                shadowVerticalOffset: (Settings.v.neuLight.startsWith("top") ? 1 : -1) * (Settings.v.neuAuto ? 4 : Settings.v.neuDistance)
+                shadowColor: Qt.rgba(0, 0, 0, Math.min(1, 1.06 * Settings.v.neuIntensity))
+                blurMax: 64
+                shadowBlur: Math.min(1, 1.7 * pop.neuBlur / 64)
+                shadowHorizontalOffset: (Settings.v.neuLight.endsWith("left") ? 1 : -1) * pop.neuDepth
+                shadowVerticalOffset: (Settings.v.neuLight.startsWith("top") ? 1 : -1) * pop.neuDepth
                 autoPaddingEnabled: true
             }
+            // how far it carries on past the edge (off-screen): past where the shadow reaches
+            readonly property real past: pop.shaded ? pop.shadowRoom + 2 : 0
 
             // the curves can't be bigger than half the width, so they grow in while opening
-            readonly property real c: Math.min(pop.curve, width / 2)
-            readonly property real r: Math.min(pop.cornerRadius, width / 2)
+            readonly property real c: Math.min(pop.curve, pop.width / 2)
+            readonly property real r: Math.min(pop.cornerRadius, pop.width / 2)
             readonly property real boxTop: pop.curve
             readonly property real boxBottom: height - pop.curve
 
@@ -22877,49 +22937,70 @@ in
                 strokeWidth: Theme.borderWidth
 
                 // on the edge, above the box; around clockwise
-                startX: 0
+                startX: shape.ox
                 startY: shape.boxTop - shape.c
                 // top curve, out of the edge into the box's top side
                 PathArc {
-                    x: shape.c
+                    x: shape.ox + shape.c
                     y: shape.boxTop
                     radiusX: shape.c
                     radiusY: shape.c
                     direction: PathArc.Counterclockwise
                 }
                 PathLine {
-                    x: shape.width - shape.r
+                    x: shape.ox + pop.width - shape.r
                     y: shape.boxTop
                 }
                 // top-right corner
                 PathArc {
-                    x: shape.width
+                    x: shape.ox + pop.width
                     y: shape.boxTop + shape.r
                     radiusX: shape.r
                     radiusY: shape.r
                 }
                 PathLine {
-                    x: shape.width
+                    x: shape.ox + pop.width
                     y: shape.boxBottom - shape.r
                 }
                 // bottom-right corner
                 PathArc {
-                    x: shape.width - shape.r
+                    x: shape.ox + pop.width - shape.r
                     y: shape.boxBottom
                     radiusX: shape.r
                     radiusY: shape.r
                 }
                 PathLine {
-                    x: shape.c
+                    x: shape.ox + shape.c
                     y: shape.boxBottom
                 }
                 // bottom curve, back out onto the edge
                 PathArc {
-                    x: 0
+                    x: shape.ox
                     y: shape.boxBottom + shape.c
                     radiusX: shape.c
                     radiusY: shape.c
                     direction: PathArc.Counterclockwise
+                }
+            }
+            // past the screen's edge, for the shadow (see above): from the top curve's
+            // end to the bottom one's, off-screen to the left
+            ShapePath {
+                fillColor: pop.shaded ? Theme.glass : "transparent"
+                strokeColor: "transparent"
+                strokeWidth: 0
+                startX: shape.ox
+                startY: shape.boxTop - shape.c
+                PathLine {
+                    x: 0
+                    y: shape.boxTop - shape.c
+                }
+                PathLine {
+                    x: 0
+                    y: shape.boxBottom + shape.c
+                }
+                PathLine {
+                    x: shape.ox
+                    y: shape.boxBottom + shape.c
                 }
             }
         }
@@ -23196,8 +23277,8 @@ in
         WlrLayershell.namespace: "workspace-dock"   // its blur rule in the Hyprland config
         color: "transparent"
         // room for the panel to grow into: as wide as it gets (its rows with the app icons,
-        // padding and the scrollbar), plus a margin, so it's never cut off
-        implicitWidth: Math.max(120, panel.bodyWidth + panel.gap + 24)
+        // padding and the scrollbar), plus a margin and its shadow, so neither is cut off
+        implicitWidth: Math.max(120, panel.bodyWidth + panel.gap + 24 + panel.shadowRoom)
 
         // ── a window being dragged here (WindowDrag.qml) ──
         // The mouse, in this window's coordinates (it starts at the screen's top left).
