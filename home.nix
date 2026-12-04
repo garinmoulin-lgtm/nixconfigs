@@ -2034,8 +2034,14 @@ in
             function clearQueue() {
                 send(["playlist-clear"]);
             }
+            // (a scan asked for while one's going: another straight after it, so it sees
+            // files that arrived in the meantime, like a download that just finished)
+            property bool rescanAgain: false
             function rescan() {
-                indexer.running = true;
+                if (indexer.running)
+                    rescanAgain = true;
+                else
+                    indexer.running = true;
             }
 
             // Turns music-index.sh's lines into song objects.
@@ -2070,6 +2076,245 @@ in
                 running: true
                 stdout: StdioCollector {
                     onStreamFinished: music.load(text)
+                }
+                onExited: if (music.rescanAgain) {
+                    music.rescanAgain = false;
+                    indexer.running = true;
+                }
+            }
+
+            // ── downloading songs (the music popup's Download tab) ──
+            // yt-dlp (configuration.nix: yt-dlp_git, from Chaotic; ffmpeg and mutagen come
+            // with it) with your options, Settings → Media → Downloading; by default
+            //   -f "bestaudio" --extract-audio --audio-format flac --audio-quality 0
+            //   --embed-thumbnail --embed-metadata --add-metadata
+            // into the music folder. One link at a time, in the order you added them; the
+            // library is scanned again after each, so the songs show up in it. They keep
+            // going with the popup closed. Also: quickshell ipc call music download <link>
+            readonly property string dlDefaultOptions: '-f "bestaudio" --extract-audio --audio-format flac --audio-quality 0 --embed-thumbnail --embed-metadata --add-metadata'
+            readonly property string dlDefaultName: "%(artist,uploader|Unknown artist)s - %(track,title)s.%(ext)s"
+            readonly property string dlOptions: {
+                // (the whole command pasted in works too: the "yt-dlp" in front is dropped)
+                const o = Settings.v.ytdlpOptions.trim().replace(/^yt-dlp\s+/, "");
+                return o !== "" ? o : dlDefaultOptions;
+            }
+            readonly property string dlDir: Settings.v.downloadDir !== "" ? Settings.v.downloadDir : musicDir
+            readonly property string dlName: Settings.v.downloadName.trim() !== "" ? Settings.v.downloadName.trim() : dlDefaultName
+            // where each link's files are made before they're moved into the folder
+            // (thrown away after, finished or not)
+            readonly property string dlTemp: (Quickshell.env("XDG_CACHE_HOME") || Quickshell.env("HOME") + "/.cache") + "/qs-music/downloads"
+
+            // newest first: { id, url, whole, state, title, got, total, speed, eta, item,
+            // items, step, error, files }. state: waiting, running, done, failed, stopped
+            property var downloads: []
+            property int dlSerial: 0
+            readonly property int dlBusy: downloads.filter(d => d.state === "waiting" || d.state === "running").length
+            readonly property bool dlFinishedAny: downloads.some(d => d.state !== "waiting" && d.state !== "running")
+
+            // (false: nothing to download)
+            function download(url, whole) {
+                url = String(url || "").trim();
+                if (url === "")
+                    return false;
+                dlSerial++;
+                downloads = [{
+                        id: dlSerial,
+                        url: url,
+                        whole: !!whole,
+                        state: "waiting",
+                        title: "",
+                        got: 0,
+                        total: 0,
+                        speed: 0,
+                        eta: -1,
+                        item: 0,
+                        items: 0,
+                        step: "",
+                        error: "",
+                        files: []
+                    }].concat(downloads);
+                dlNext();
+                return true;
+            }
+            function dlGet(id) {
+                return downloads.find(d => d.id === id) || null;
+            }
+            function dlSet(id, changes) {
+                downloads = downloads.map(d => d.id === id ? Object.assign({}, d, changes) : d);
+            }
+            function stopDownload(id) {
+                const d = dlGet(id);
+                if (!d)
+                    return;
+                if (d.state === "waiting")
+                    dlSet(id, {
+                        state: "stopped"
+                    });
+                else if (d.state === "running" && dlProc.job === id) {
+                    dlProc.stopped = true;
+                    dlProc.running = false;     // SIGTERM; the script passes it on (below)
+                }
+            }
+            function retryDownload(id) {
+                dlSet(id, {
+                    state: "waiting",
+                    error: "",
+                    step: "",
+                    got: 0,
+                    total: 0,
+                    files: []
+                });
+                dlNext();
+            }
+            function forgetDownload(id) {
+                if (dlProc.job !== id)
+                    downloads = downloads.filter(d => d.id !== id);
+            }
+            function clearFinished() {
+                downloads = downloads.filter(d => d.state === "waiting" || d.state === "running");
+            }
+            // the next one waiting (the oldest: the list is newest first)
+            function dlNext() {
+                if (dlProc.running || dlProc.job >= 0)
+                    return;
+                const waiting = downloads.filter(d => d.state === "waiting");
+                if (waiting.length === 0)
+                    return;
+                const job = waiting[waiting.length - 1];
+                const temp = dlTemp + "/" + job.id;
+                dlProc.job = job.id;
+                dlProc.stopped = false;
+                dlProc.lastError = "";
+                dlProc.lastErr = "";
+                dlSet(job.id, {
+                    state: "running",
+                    step: "Starting"
+                });
+                // $1 link, $2 folder, $3 temp folder, $4 file names, then the arguments
+                // this needs to follow along (after your options, so they win)
+                const script = 'u=$1 d=$2 t=$3 o=$4; shift 4\n'
+                    + 'mkdir -p "$d" "$t" || exit 1\n'
+                    + 'yt-dlp -P "$d" -P "temp:$t" -o "$o" ' + dlOptions + ' "$@" -- "$u" &\n'
+                    + 'p=$!\n'
+                    // stopping: yt-dlp and what it's running (ffmpeg converting) both go
+                    + "trap '${pkgs.procps}/bin/pkill -TERM -P \"$p\"; kill -TERM \"$p\" 2>/dev/null' TERM INT\n"
+                    + 'wait "$p"; s=$?\n'
+                    + 'while kill -0 "$p" 2>/dev/null; do wait "$p"; done\n'
+                    + 'rm -rf "$t"\n'
+                    + 'exit $s';
+                dlProc.command = ["sh", "-c", script, "sh", job.url, dlDir, temp, dlName,
+                    job.whole ? "--yes-playlist" : "--no-playlist",
+                    "--newline", "--progress", "--progress-delta", "0.3", "--no-simulate",
+                    // what it's on: before each song downloads
+                    "--print", "before_dl:QSIT\t%(playlist_index|)s\t%(n_entries|)s\t%(track,title)s",
+                    "--progress-template", "download:QSDL\t%(progress.status)s\t%(progress.downloaded_bytes|0)s\t%(progress.total_bytes,progress.total_bytes_estimate|0)s\t%(progress.speed|0)s\t%(progress.eta|)s",
+                    "--progress-template", "postprocess:QSPP\t%(progress.postprocessor)s\t%(progress.status)s",
+                    // each song's file, once it's in the folder
+                    "--print", "after_move:QSOK\t%(filepath)s",
+                    // a whole playlist, once it's all done: its name
+                    "--print", "playlist:QSPL\t%(title)s"];
+                dlProc.running = true;
+            }
+            // what a post-processor step is called (yt-dlp's names for them)
+            function dlStep(pp) {
+                if (pp.includes("ExtractAudio"))
+                    return "Converting";
+                if (pp.includes("Thumbnail"))
+                    return "Adding the cover";
+                if (pp.includes("Metadata"))
+                    return "Adding the tags";
+                if (pp.includes("Move"))
+                    return "Saving";
+                return pp;
+            }
+            function dlLine(line) {
+                const id = dlProc.job;
+                const f = line.split("\t");
+                if (f[0] === "QSIT")
+                    dlSet(id, {
+                        item: Number(f[1]) || 0,
+                        items: Number(f[2]) || 0,
+                        title: f.slice(3).join("\t"),
+                        step: "Starting",
+                        got: 0,
+                        total: 0
+                    });
+                else if (f[0] === "QSDL")
+                    dlSet(id, {
+                        step: f[1] === "finished" ? "Downloaded" : "Downloading",
+                        got: Number(f[2]) || 0,
+                        total: Number(f[3]) || 0,
+                        speed: Number(f[4]) || 0,
+                        eta: f[5] === "" || isNaN(Number(f[5])) ? -1 : Number(f[5])
+                    });
+                else if (f[0] === "QSPP" && f[2] === "started")
+                    dlSet(id, {
+                        step: dlStep(f[1])
+                    });
+                else if (f[0] === "QSPL" && f.slice(1).join("\t") !== "")
+                    dlSet(id, {
+                        title: f.slice(1).join("\t")
+                    });
+                else if (f[0] === "QSOK") {
+                    const d = dlGet(id);
+                    if (d)
+                        dlSet(id, {
+                            files: d.files.concat([f.slice(1).join("\t")])
+                        });
+                }
+            }
+            Process {
+                id: dlProc
+                property int job: -1
+                property bool stopped: false
+                property string lastError: ""   // yt-dlp's last ERROR: line
+                property string lastErr: ""     // the last line it wrote there at all
+                stdout: SplitParser {
+                    onRead: line => music.dlLine(line)
+                }
+                stderr: SplitParser {
+                    onRead: line => {
+                        if (line.trim() === "")
+                            return;
+                        dlProc.lastErr = line.trim();
+                        // ("ERROR: [youtube] abc123: Video unavailable": the part after the id)
+                        if (line.startsWith("ERROR:"))
+                            dlProc.lastError = line.slice(6).trim().replace(/^\[[^\]]+\]\s*[^\s:]+:\s*/, "");
+                    }
+                }
+                onExited: code => {
+                    const id = dlProc.job;
+                    const d = music.dlGet(id);
+                    if (d) {
+                        if (dlProc.stopped)
+                            music.dlSet(id, {
+                                state: "stopped",
+                                step: ""
+                            });
+                        else if (code === 0)
+                            music.dlSet(id, {
+                                state: "done",
+                                step: ""
+                            });
+                        else
+                            music.dlSet(id, {
+                                state: "failed",
+                                step: "",
+                                error: code === 127 ? "yt-dlp isn't installed (yt-dlp_git, in configuration.nix)" : dlProc.lastError || dlProc.lastErr || "yt-dlp stopped (code " + code + ")"
+                            });
+                        if (d.files.length > 0)
+                            music.rescan();
+                    }
+                    dlProc.job = -1;
+                    music.dlNext();
+                }
+            }
+            IpcHandler {
+                target: "music"
+                // quickshell ipc call music download <link>: just that song, not a playlist
+                // it's in (the Download tab's Whole playlist for that)
+                function download(url: string): void {
+                    music.download(url, false);
                 }
             }
 
@@ -2873,11 +3118,27 @@ in
                     }
 
                     // (the shading, neumorphic or flat, is its own setting: Glass.qml)
+                    // Smooth: the bar's shadow as a card its size would have, but carried on
+                    // past the top and both sides of the screen. Its own (Glass's) was
+                    // moved toward the light's far side whole, ends and all, so at one end
+                    // it faded out just short of the screen's side, and the curve there sat
+                    // flat on the wallpaper while the rest of the bar stood out of it.
+                    NeuShadow {
+                        id: barShade
+                        visible: Theme.barStyle === "smooth" && on
+                        basis: Math.min(barBody.width, barBody.height)
+                        x: -reach - 2
+                        y: -reach - 2
+                        width: parent.width + 2 * (reach + 2)
+                        height: parent.height + reach + 2
+                        radius: 0
+                    }
                     Glass {
                         visible: Theme.barStyle === "smooth"
                         anchors.fill: parent
                         radius: 0
                         outlined: false     // edge to edge, and its popups melt into it
+                        castShadow: false   // (barShade, above)
                     }
                     Glass {
                         visible: Theme.barStyle === "floating"
@@ -3887,9 +4148,78 @@ in
                                                     }
                                                 }
                                             }
+
+                                            // Download: an icon (the buttons on the right leave
+                                            // no room for the word), with how many are going
+                                            Rectangle {
+                                                id: dlTab
+                                                readonly property bool selected: lib.tab === "download"
+                                                width: dlTabRow.implicitWidth + 16
+                                                height: 26
+                                                radius: height / 2
+                                                color: selected ? Theme.accent : dlTabMouse.containsMouse ? Theme.pill : "transparent"
+                                                scale: dlTabMouse.pressed ? 0.85 : 1
+                                                Behavior on color {
+                                                    ColorAnimation {
+                                                        duration: 120
+                                                    }
+                                                }
+                                                Behavior on scale {
+                                                    NumberAnimation {
+                                                        duration: 120
+                                                        easing.type: Easing.OutCubic
+                                                    }
+                                                }
+                                                Row {
+                                                    id: dlTabRow
+                                                    anchors.centerIn: parent
+                                                    spacing: 3
+                                                    Text {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: "download"
+                                                        color: dlTab.selected ? Theme.bg : Theme.text
+                                                        font.family: Theme.iconFont
+                                                        font.pixelSize: Theme.iconSize
+                                                        font.variableAxes: Theme.iconAxes
+                                                    }
+                                                    Text {
+                                                        visible: music.dlBusy > 0
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: music.dlBusy
+                                                        color: dlTab.selected ? Theme.bg : Theme.text
+                                                        font.family: Theme.font
+                                                        font.pixelSize: Theme.textSize
+                                                        font.weight: 700
+                                                    }
+                                                }
+                                                MouseArea {
+                                                    id: dlTabMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: lib.tab = "download"
+                                                }
+                                                HoverTip {
+                                                    show: dlTabMouse.containsMouse
+                                                    cut: true
+                                                    title: "Download songs from a link"
+                                                }
+                                            }
                                         }
 
                                         Row {
+                                            visible: lib.tab === "download"
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            IconButton {        // the finished, stopped and failed ones off the list
+                                                visible: music.dlFinishedAny
+                                                icon: "clear_all"
+                                                tip: "Clear the finished ones from the list"
+                                                onClicked: music.clearFinished()
+                                            }
+                                        }
+                                        Row {
+                                            visible: lib.tab !== "download"
                                             anchors.right: parent.right
                                             anchors.verticalCenter: parent.verticalCenter
 
@@ -3937,6 +4267,314 @@ in
                                                 tip: music.scanning ? "Scanning ~/Music..." : "Scan ~/Music again"
                                                 iconColor: music.scanning ? Theme.accent : Theme.text
                                                 onClicked: music.rescan()
+                                            }
+                                        }
+                                    }
+
+                                    // ── Download: songs from a link (yt-dlp; the music Scope at the top) ──
+                                    // Paste a link, Enter. A link to a song in a playlist gets just the
+                                    // song, unless you say Whole playlist. The list below is what's
+                                    // waiting, going and done, newest on top; they keep going with the
+                                    // popup closed. As tall as the library's view, so switching tabs
+                                    // doesn't make the popup jump.
+                                    Column {
+                                        id: dlView
+                                        visible: lib.tab === "download"
+                                        width: parent.width
+                                        height: search.height + 8 + 28 + 8 + songList.height
+                                        spacing: 8
+
+                                        property bool whole: false
+                                        readonly property bool inPlaylist: /[?&]list=/.test(dlUrl.text)
+                                        function go() {
+                                            if (music.download(dlUrl.text, inPlaylist && whole)) {
+                                                dlUrl.text = "";
+                                                whole = false;
+                                            }
+                                        }
+                                        // what comes out, and where: from the options and the folder
+                                        readonly property string what: {
+                                            const m = music.dlOptions.match(/--audio-format[= ]+["']?(\w+)/);
+                                            return m ? m[1].toUpperCase() : /(^|\s)(-x|--extract-audio)(\s|$)/.test(music.dlOptions) ? "Audio" : "";
+                                        }
+                                        readonly property string where: {
+                                            const h = Quickshell.env("HOME");
+                                            return music.dlDir.startsWith(h) ? "~" + music.dlDir.slice(h.length) : music.dlDir;
+                                        }
+                                        // numbers for the status line
+                                        function size(n) {
+                                            return n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " kB";
+                                        }
+                                        function status(d) {
+                                            const of = d.items > 1 && d.item > 0 ? "  ·  " + d.item + " of " + d.items : "";
+                                            if (d.state === "waiting")
+                                                return "Waiting";
+                                            if (d.state === "stopped")
+                                                return "Stopped";
+                                            if (d.state === "failed")
+                                                return d.error;
+                                            if (d.state === "done")
+                                                return d.files.length > 1 ? d.files.length + " songs, in your library" : d.files.length === 1 ? "In your library" : "Finished";
+                                            if (d.step === "Downloading" && d.total > 0) {
+                                                const parts = [Math.floor(100 * d.got / d.total) + "%"];
+                                                if (d.speed > 0)
+                                                    parts.push(size(d.speed) + "/s");
+                                                if (d.eta >= 0)
+                                                    parts.push(lib.fmt(d.eta) + " left");
+                                                return parts.join("  ·  ") + of;
+                                            }
+                                            return d.step + "…" + of;
+                                        }
+
+                                        // the link, and Download
+                                        Item {
+                                            width: parent.width
+                                            height: search.height
+                                            TextField {
+                                                id: dlUrl
+                                                anchors.left: parent.left
+                                                anchors.right: dlGo.left
+                                                anchors.rightMargin: 6
+                                                height: parent.height
+                                                placeholderText: "Paste a link: YouTube, SoundCloud, Bandcamp…"
+                                                placeholderTextColor: Theme.pillIcon
+                                                color: Theme.text
+                                                font.family: Theme.font
+                                                font.pixelSize: Theme.textSize
+                                                leftPadding: 12
+                                                rightPadding: 12
+                                                selectByMouse: true
+                                                background: Rectangle {
+                                                    radius: height / 2
+                                                    color: Theme.glass
+                                                    border.width: 1
+                                                    border.color: dlUrl.activeFocus ? Theme.accent : Theme.pillIcon
+                                                }
+                                                onAccepted: dlView.go()
+                                            }
+                                            Rectangle {
+                                                id: dlGo
+                                                readonly property bool ready: dlUrl.text.trim() !== ""
+                                                anchors.right: parent.right
+                                                width: parent.height
+                                                height: parent.height
+                                                radius: height / 2
+                                                color: ready ? Theme.accent : Theme.pill
+                                                opacity: ready ? 1 : 0.6
+                                                scale: dlGoMouse.pressed && ready ? 0.9 : 1
+                                                Behavior on color {
+                                                    ColorAnimation {
+                                                        duration: 120
+                                                    }
+                                                }
+                                                Behavior on scale {
+                                                    NumberAnimation {
+                                                        duration: 120
+                                                        easing.type: Easing.OutCubic
+                                                    }
+                                                }
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "download"
+                                                    color: dlGo.ready ? Theme.bg : Theme.text
+                                                    font.family: Theme.iconFont
+                                                    font.pixelSize: Theme.iconSize
+                                                    font.variableAxes: Theme.iconAxes
+                                                }
+                                                MouseArea {
+                                                    id: dlGoMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: dlGo.ready ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                    onClicked: dlView.go()
+                                                }
+                                                HoverTip {
+                                                    show: dlGoMouse.containsMouse
+                                                    cut: true
+                                                    title: "Download"
+                                                }
+                                            }
+                                        }
+
+                                        // a song in a playlist: just it, or the whole playlist; and
+                                        // what it'll make, where
+                                        Item {
+                                            width: parent.width
+                                            height: 28
+                                            Chip {
+                                                id: wholeChip
+                                                visible: dlView.inPlaylist
+                                                anchors.left: parent.left
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                label: "Whole playlist"
+                                                selected: dlView.whole
+                                                onClicked: dlView.whole = !dlView.whole
+                                            }
+                                            Text {
+                                                anchors.left: wholeChip.visible ? wholeChip.right : parent.left
+                                                anchors.leftMargin: wholeChip.visible ? 10 : 4
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                elide: Text.ElideMiddle
+                                                text: (dlView.what !== "" ? dlView.what + ", into " : "Into ") + dlView.where
+                                                color: Theme.text
+                                                opacity: 0.6
+                                                font.family: Theme.font
+                                                font.pixelSize: Theme.textSize * 0.9
+                                            }
+                                        }
+
+                                        // what's waiting, going and done
+                                        Item {
+                                            width: parent.width
+                                            height: songList.height
+
+                                            Text {
+                                                visible: music.downloads.length === 0
+                                                width: parent.width
+                                                wrapMode: Text.Wrap
+                                                text: "Songs you download show up here, then in your library. The options (FLAC, cover, tags) are in Settings → Media."
+                                                color: Theme.text
+                                                opacity: 0.6
+                                                font.family: Theme.font
+                                                font.pixelSize: Theme.textSize
+                                            }
+                                            ListView {
+                                                FastWheel {}
+                                                id: dlList
+                                                anchors.fill: parent
+                                                clip: true
+                                                spacing: 2
+                                                model: music.downloads
+                                                boundsBehavior: Flickable.StopAtBounds
+                                                ScrollBar.vertical: ThinScrollBar {}
+                                                delegate: Item {
+                                                    id: dlRow
+                                                    required property var modelData
+                                                    readonly property var d: modelData
+                                                    readonly property bool going: d.state === "waiting" || d.state === "running"
+                                                    width: ListView.view.width
+                                                    height: 50
+
+                                                    HoverHandler {
+                                                        id: dlRowHover
+                                                    }
+                                                    Rectangle {
+                                                        anchors.fill: parent
+                                                        radius: Theme.radius
+                                                        color: dlRowHover.hovered ? Theme.pill : "transparent"
+                                                        Behavior on color {
+                                                            ColorAnimation {
+                                                                duration: 120
+                                                            }
+                                                        }
+                                                    }
+                                                    // how it's going
+                                                    Text {
+                                                        id: dlIcon
+                                                        x: 8
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: ({
+                                                                waiting: "schedule",
+                                                                running: "downloading",
+                                                                done: "check_circle",
+                                                                failed: "error",
+                                                                stopped: "block"
+                                                            })[dlRow.d.state]
+                                                        color: dlRow.d.state === "done" ? Theme.accent : dlRow.d.state === "failed" ? Theme.red : Theme.text
+                                                        opacity: dlRow.d.state === "waiting" || dlRow.d.state === "stopped" ? 0.6 : 1
+                                                        font.family: Theme.iconFont
+                                                        font.pixelSize: Theme.iconSize * 1.1
+                                                        font.variableAxes: Theme.iconAxes
+                                                    }
+                                                    Column {
+                                                        id: dlText
+                                                        anchors.left: dlIcon.right
+                                                        anchors.leftMargin: 10
+                                                        anchors.right: dlButtons.left
+                                                        anchors.rightMargin: 6
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        spacing: 2
+                                                        Text {
+                                                            width: parent.width
+                                                            elide: Text.ElideRight
+                                                            textFormat: Text.PlainText
+                                                            // the song's name once yt-dlp knows it; till then the link
+                                                            text: dlRow.d.title !== "" ? dlRow.d.title : dlRow.d.url.replace(/^https?:\/\/(www\.|m\.)?/, "")
+                                                            color: Theme.text
+                                                            font.family: Theme.font
+                                                            font.pixelSize: Theme.textSize
+                                                            font.weight: 600
+                                                        }
+                                                        Text {
+                                                            id: dlStatus
+                                                            width: parent.width
+                                                            elide: Text.ElideRight
+                                                            textFormat: Text.PlainText
+                                                            text: dlView.status(dlRow.d)
+                                                            color: dlRow.d.state === "failed" ? Theme.red : Theme.text
+                                                            opacity: dlRow.d.state === "failed" ? 1 : 0.65
+                                                            font.family: Theme.font
+                                                            font.pixelSize: Theme.textSize * 0.85
+                                                        }
+                                                        // the progress, while it's downloading (full while it converts)
+                                                        Rectangle {
+                                                            visible: dlRow.d.state === "running"
+                                                            width: parent.width
+                                                            height: 3
+                                                            radius: 1.5
+                                                            color: Theme.pill
+                                                            Rectangle {
+                                                                height: parent.height
+                                                                radius: 1.5
+                                                                color: Theme.accent
+                                                                width: parent.width * (dlRow.d.step === "Downloading" && dlRow.d.total > 0 ? Math.min(1, dlRow.d.got / dlRow.d.total) : dlRow.d.step === "Starting" ? 0 : 1)
+                                                                Behavior on width {
+                                                                    NumberAnimation {
+                                                                        duration: 250
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    // the whole of a long error, on hover
+                                                    HoverTip {
+                                                        show: dlRowHover.hovered && dlRow.d.state === "failed"
+                                                        cut: dlStatus.truncated
+                                                        title: dlRow.d.error
+                                                    }
+                                                    Row {
+                                                        id: dlButtons
+                                                        anchors.right: parent.right
+                                                        anchors.rightMargin: 4
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        IconButton {
+                                                            visible: dlRow.d.state === "done" && dlRow.d.files.length > 0 && music.connected
+                                                            icon: "play_arrow"
+                                                            tip: dlRow.d.files.length > 1 ? "Play them" : "Play it"
+                                                            onClicked: if (dlRow.d.files.length === 1)
+                                                                music.playNow(dlRow.d.files[0])
+                                                            else
+                                                                music.playAll(dlRow.d.files.map(f => ({
+                                                                            path: f
+                                                                        })))
+                                                        }
+                                                        IconButton {
+                                                            visible: dlRow.d.state === "failed" || dlRow.d.state === "stopped"
+                                                            icon: "refresh"
+                                                            tip: "Try again"
+                                                            onClicked: music.retryDownload(dlRow.d.id)
+                                                        }
+                                                        IconButton {
+                                                            icon: dlRow.going ? "stop_circle" : "close"
+                                                            tip: dlRow.going ? "Stop" : "Take it off the list"
+                                                            onClicked: if (dlRow.going)
+                                                                music.stopDownload(dlRow.d.id)
+                                                            else
+                                                                music.forgetDownload(dlRow.d.id)
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -4181,6 +4819,8 @@ in
                                         wrapMode: Text.Wrap
                                         visible: text !== ""
                                         text: {
+                                            if (lib.tab === "download")
+                                                return "";
                                             if (!music.connected)
                                                 return "The player isn't running. Start it with:\nsystemctl --user start music-player";
                                             if (lib.tab === "queue")
@@ -7212,6 +7852,13 @@ in
                 batteryCritical: 5,
                 // music library folder ("" = ~/Music)
                 musicDir: "",
+                // downloading songs (the music popup's Download tab): yt-dlp's options
+                // ("" = -f "bestaudio" --extract-audio --audio-format flac --audio-quality 0
+                // --embed-thumbnail --embed-metadata --add-metadata), the folder ("" = the
+                // music folder) and the file names ("" = Artist - Title)
+                ytdlpOptions: "",
+                downloadDir: "",
+                downloadName: "",
                 // system monitor: graph span (s), what the bar shows (temp, cpu, mem, gpu)
                 sysmonHistory: 60,
                 sysmonBar: "temp",
@@ -7512,6 +8159,9 @@ in
                 property int batteryLow: root.defaults.batteryLow
                 property int batteryCritical: root.defaults.batteryCritical
                 property string musicDir: root.defaults.musicDir
+                property string ytdlpOptions: root.defaults.ytdlpOptions
+                property string downloadDir: root.defaults.downloadDir
+                property string downloadName: root.defaults.downloadName
                 property int sysmonHistory: root.defaults.sysmonHistory
                 property string sysmonBar: root.defaults.sysmonBar
                 property var barLeft: root.defaults.barLeft
@@ -11502,12 +12152,15 @@ in
         property color color: Theme.glass
         property real neuScale: 1        // smaller for little things (the bar's pills)
         property bool outlined: true     // the border (Settings → Style → Surfaces), if any
+        // its shadows: off for one whose shadow something else draws (the smooth bar's:
+        // shell.qml), which keeps the surface (convex, concave) all the same
+        property bool castShadow: true
 
         readonly property real strength: Settings.v.neuIntensity
         readonly property int sy: Settings.v.neuLight.startsWith("top") ? 1 : -1
 
         NeuShadow {
-            visible: g.shadow && on
+            visible: g.shadow && g.castShadow && on
             anchors.fill: body
             radius: g.radius
             scale: g.neuScale
@@ -14940,10 +15593,20 @@ in
     import Quickshell
     import Quickshell.Services.Mpris
 
-    // Settings → Media: the music library's folder, and what's playing
+    // Settings → Media: the music library's folder, downloading songs into it, and
+    // what's playing
     Column {
         id: page
         spacing: 26
+
+        // yt-dlp's options when you haven't set any (shell.qml: music.dlDefaultOptions)
+        readonly property string defaultOptions: '-f "bestaudio" --extract-audio --audio-format flac --audio-quality 0 --embed-thumbnail --embed-metadata --add-metadata'
+        // the default is kept as "" (so a better default later reaches you)
+        function saveOptions() {
+            const o = opts.text.trim().replace(/^yt-dlp\s+/, "");
+            Settings.v.ytdlpOptions = o === page.defaultOptions ? "" : o;
+            opts.text = o !== "" ? o : page.defaultOptions;
+        }
 
         SetSection {
             title: "Music library"
@@ -14976,6 +15639,85 @@ in
                     icon: "refresh"
                     text: "Rescan"
                     onClicked: Settings.rescanMusic()
+                }
+            }
+        }
+
+        // the music popup's Download tab (shell.qml: the music Scope runs yt-dlp)
+        SetSection {
+            title: "Downloading"
+            caption: "The music player's Download tab: songs from a link, with yt-dlp"
+            actions: SetButton {
+                icon: "restart_alt"
+                text: "Reset"
+                enabled: !Settings.isDefault(["ytdlpOptions", "downloadDir", "downloadName"])
+                onClicked: {
+                    Settings.reset(["ytdlpOptions", "downloadDir", "downloadName"]);
+                    opts.text = page.defaultOptions;
+                    dlDir.text = "";
+                    dlName.text = "";
+                }
+            }
+            SetRow {
+                label: "Options"
+                description: "What yt-dlp is told; the link, the folder and the file name are added"
+                Row {
+                    spacing: 8
+                    SetField {
+                        id: opts
+                        width: 300
+                        mono: true
+                        text: Settings.v.ytdlpOptions !== "" ? Settings.v.ytdlpOptions : page.defaultOptions
+                        onEdited: t => opts.text = t
+                        onAccepted: page.saveOptions()
+                    }
+                    SetButton {
+                        icon: "check"
+                        text: "Use"
+                        onClicked: page.saveOptions()
+                    }
+                }
+            }
+            SetRow {
+                label: "Folder"
+                description: "Blank = the music folder"
+                Row {
+                    spacing: 8
+                    SetField {
+                        id: dlDir
+                        width: 260
+                        mono: true
+                        text: Settings.v.downloadDir
+                        placeholder: "the music folder"
+                        onEdited: t => dlDir.text = t
+                        onAccepted: Settings.v.downloadDir = dlDir.text.trim().replace(/^~/, Quickshell.env("HOME"))
+                    }
+                    SetButton {
+                        icon: "check"
+                        text: "Use"
+                        onClicked: Settings.v.downloadDir = dlDir.text.trim().replace(/^~/, Quickshell.env("HOME"))
+                    }
+                }
+            }
+            SetRow {
+                label: "File names"
+                description: "yt-dlp's output template · blank = Artist - Title"
+                Row {
+                    spacing: 8
+                    SetField {
+                        id: dlName
+                        width: 260
+                        mono: true
+                        text: Settings.v.downloadName
+                        placeholder: "%(artist,uploader)s - %(title)s"
+                        onEdited: t => dlName.text = t
+                        onAccepted: Settings.v.downloadName = dlName.text.trim()
+                    }
+                    SetButton {
+                        icon: "check"
+                        text: "Use"
+                        onClicked: Settings.v.downloadName = dlName.text.trim()
+                    }
                 }
             }
         }
@@ -15584,10 +16326,15 @@ in
         readonly property bool on: Settings.v.shading === "neumorphic"
         visible: on
 
-        readonly property real depth: (Settings.v.neuAuto ? Math.max(5, Math.min(10, Math.min(width, height) / 6)) : Settings.v.neuDistance) * scale
+        // what the distance is worked out from: its size, unless it's drawn bigger than
+        // the thing it's for (the smooth bar's, carried on past the screen's edges)
+        property real basis: Math.min(width, height)
+        readonly property real depth: (Settings.v.neuAuto ? Math.max(5, Math.min(10, basis / 6)) : Settings.v.neuDistance) * scale
         // tied to the distance: blur below about 1.5× it left a hard-edged slab sticking
         // out (the shadow's solid middle), far above it was a glow all round (bloom)
         readonly property real blur: depth * (Settings.v.neuAuto ? 2.4 : Settings.v.neuSoft)
+        // about how far past the thing it reaches
+        readonly property real reach: Math.ceil(depth + blur)
         readonly property real strength: Settings.v.neuIntensity
         readonly property int sx: Settings.v.neuLight.endsWith("left") ? 1 : -1
         readonly property int sy: Settings.v.neuLight.startsWith("top") ? 1 : -1
@@ -17090,6 +17837,10 @@ in
             {"page": "media", "sub": "", "section": "Music library", "label": "Music library", "desc": "", "kind": "section", "keys": ""},
             {"page": "media", "sub": "", "section": "Music library", "label": "Folder", "desc": "Blank = ~/Music", "kind": "row", "keys": ""},
             {"page": "media", "sub": "", "section": "Music library", "label": "Scan again", "desc": "For new songs", "kind": "row", "keys": ""},
+            {"page": "media", "sub": "", "section": "Downloading", "label": "Downloading", "desc": "The music player's Download tab: songs from a link, with yt-dlp", "kind": "section", "keys": "yt-dlp youtube download clone flac music"},
+            {"page": "media", "sub": "", "section": "Downloading", "label": "Options", "desc": "What yt-dlp is told", "kind": "row", "keys": "yt-dlp youtube download clone flac music"},
+            {"page": "media", "sub": "", "section": "Downloading", "label": "Folder", "desc": "Blank = the music folder", "kind": "row", "keys": "yt-dlp youtube download clone flac music"},
+            {"page": "media", "sub": "", "section": "Downloading", "label": "File names", "desc": "yt-dlp's output template", "kind": "row", "keys": "yt-dlp youtube download clone flac music"},
             {"page": "media", "sub": "", "section": "Players", "label": "Players", "desc": "", "kind": "section", "keys": ""},
             {"page": "power", "sub": "", "section": "Power mode", "label": "Power mode", "desc": "", "kind": "section", "keys": "power profile power-profiles-daemon performance saver balanced"},
             {"page": "power", "sub": "", "section": "Power mode", "label": "Mode", "desc": "Quieter, longer battery · Fastest · Balanced", "kind": "row", "keys": "power profile power-profiles-daemon performance saver balanced"},
