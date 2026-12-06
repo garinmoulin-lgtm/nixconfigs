@@ -788,6 +788,109 @@ let
     echo "hyprland=$(hyprctl version 2>/dev/null | head -n 1 | cut -d' ' -f2)"
   '';
 
+  # `shell-rec`: the screen recorder behind the shell's Recorder (Recording.qml), on
+  # gpu-screen-recorder (configuration.nix: programs.gpu-screen-recorder). The shell
+  # starts it detached, so a recording carries on through a reload of the shell.
+  #   shell-rec start FILE SOURCE [gpu-screen-recorder options...]
+  #     SOURCE: a monitor's name (DP-1...), "area" (drag one out: slurp) or "portal"
+  #   shell-rec stop     stop and save (SIGINT; while dragging an area: give up)
+  #   shell-rec pause    pause / go on (SIGUSR2)
+  # What it's doing is one line in $XDG_RUNTIME_DIR/shell-rec/state, for the shell:
+  #   state, pid, started (s), paused for (s), paused at (s), file, exit code (tabs between)
+  #   state: area (dragging one out), recording, paused; then saved, failed or cancelled
+  # A saved one gets a thumbnail in ~/.cache/shell-rec, and a notification.
+  recScript = pkgs.writeShellScript "shell-rec" ''
+    r="''${XDG_RUNTIME_DIR:-/tmp}/shell-rec"
+    thumbs="$HOME/.cache/shell-rec"
+    mkdir -p "$r"
+    put() {
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" > "$r/state.new" && mv -f "$r/state.new" "$r/state"
+    }
+    get() {
+      st=""; pid=""; since=0; pfor=0; pat=0; file=""; code=""
+      [ -r "$r/state" ] && IFS="$(printf '\t')" read -r st pid since pfor pat file code < "$r/state"
+    }
+    alive() {
+      [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    }
+    case "$1" in
+      start)
+        get
+        if alive; then
+          case $st in area | recording | paused) echo "shell-rec: already recording" >&2; exit 3 ;; esac
+        fi
+        out=$2; src=$3
+        shift 3
+        case $src in
+          area)
+            put area $$ 0 0 0 "$out" -
+            if ! g=$(${pkgs.slurp}/bin/slurp -f '%wx%h+%x+%y'); then
+              put cancelled - 0 0 0 "$out" -
+              exit 4
+            fi
+            set -- -w region -region "$g" "$@"
+            ;;
+          *) set -- -w "$src" "$@" ;;
+        esac
+        mkdir -p "$(dirname "$out")"
+        # (a background job of a script starts with Ctrl+C's SIGINT ignored, and that's
+        # how it's stopped: put it back first)
+        (
+          trap - INT QUIT
+          exec gpu-screen-recorder "$@" -o "$out" 2> "$r/log"
+        ) &
+        p=$!
+        put recording "$p" "$(date +%s)" 0 0 "$out" -
+        wait "$p"
+        c=$?
+        get
+        if [ -s "$out" ]; then
+          mkdir -p "$thumbs"
+          t="$thumbs/$(basename "$out").jpg"
+          ${pkgs.ffmpeg}/bin/ffmpeg -v quiet -y -ss 0.4 -i "$out" -frames:v 1 -vf scale=360:-2 "$t" ||
+            ${pkgs.ffmpeg}/bin/ffmpeg -v quiet -y -i "$out" -frames:v 1 -vf scale=360:-2 "$t"
+          [ -s "$t" ] || t=video-x-generic
+          put saved - "$since" "$pfor" "$pat" "$out" "$c"
+          (
+            a=$(${pkgs.libnotify}/bin/notify-send -a Recorder -i "$t" -h boolean:suppress-sound:true \
+              -A default=Open -A folder="Show in folder" "Recording saved" "$(basename "$out")")
+            case $a in
+              default) exec ${pkgs.xdg-utils}/bin/xdg-open "$out" ;;
+              folder) exec ${pkgs.xdg-utils}/bin/xdg-open "$(dirname "$out")" ;;
+            esac
+          ) &
+        else
+          rm -f "$out"
+          put failed - 0 0 0 "$out" "$c"
+          ${pkgs.libnotify}/bin/notify-send -a Recorder -i dialog-error "Recording failed" \
+            "$(grep -v '^ *$' "$r/log" | tail -n 1)"
+        fi
+        ;;
+      stop)
+        get
+        alive || exit 1
+        case $st in
+          area) ${pkgs.procps}/bin/pkill -TERM -P "$pid" ;;
+          paused) kill -USR2 "$pid"; sleep 0.2; kill -INT "$pid" ;;
+          recording) kill -INT "$pid" ;;
+        esac
+        ;;
+      pause)
+        get
+        alive || exit 1
+        now=$(date +%s)
+        case $st in
+          recording) kill -USR2 "$pid" && put paused "$pid" "$since" "$pfor" "$now" "$file" - ;;
+          paused) kill -USR2 "$pid" && put recording "$pid" "$since" "$((pfor + now - pat))" 0 "$file" - ;;
+        esac
+        ;;
+      *)
+        echo "usage: shell-rec start FILE SOURCE [options] | stop | pause" >&2
+        exit 2
+        ;;
+    esac
+  '';
+
   # `lock`: the lock screen. It lives with the login screen in /etc/greetd/greeter
   # (lock.qml in configuration.nix) and looks the same, because it's built from the
   # same pieces. -n: if it's already locked, don't start a second one.
@@ -2813,6 +2916,40 @@ in
                 Overlays.capture(mode, 0);
             }
         }
+        // ── Recording the screen ── (Recording.qml; Super + Shift + R)
+        IpcHandler {
+            target: "recorder"
+            // start (on the screen you're on, after its delay) or stop and save
+            function toggle(): void {
+                Recording.toggle("");
+            }
+            function start(): void {
+                Recording.start("");
+            }
+            function stop(): void {
+                Recording.stop();
+            }
+            function pause(): void {
+                Recording.togglePause();
+            }
+        }
+        // ── A bar widget's popup, from a key ── (Super + A: Quick settings, Super + N:
+        // Notes): on the screen you're on, if that widget's on its bar
+        IpcHandler {
+            target: "bar"
+            function toggle(id: string): void {
+                const mon = Hyprland.focusedMonitor;
+                const b = mon ? Ui.bars[mon.name] : null;
+                const w = b ? b.mod(id) : null;
+                if (!w || typeof w.openPopup !== "function")
+                    return;
+                if (w.open)
+                    w.closePopup();
+                else
+                    w.openPopup();
+            }
+        }
+
         // ── The on-screen display ── (Osd.qml): volume, microphone, brightness keys
         Osd {}
 
@@ -2948,7 +3085,8 @@ in
                 // ── the widgets' order (Settings.v.barLeft / barRight) ──
                 // Each widget is tagged objectName "mod:<id>". Re-parenting puts them in
                 // the rows in list order (a Row lays its children out in that order);
-                // the rest wait in barPool.
+                // the rest wait in barPool. So do ones set to show on other screens than
+                // this one (their Screens option: Settings.showsOn).
                 function layoutBar() {
                     if (Ui.openWidget && Ui.openWidget.barContent === bar.contentItem)
                         Ui.openWidget.closePopup();
@@ -2962,21 +3100,47 @@ in
                     for (const id in mods)
                         mods[id].parent = barPool;
                     for (const id of Settings.v.barLeft)
-                        if (mods[id])
+                        if (mods[id] && Settings.showsOn(id, bar.screen))
                             mods[id].parent = barLeft;
                     for (const id of Settings.v.barRight)
-                        if (mods[id])
+                        if (mods[id] && Settings.showsOn(id, bar.screen))
                             mods[id].parent = barRight;
                     barLeft.forceLayout();
                     barRight.forceLayout();
                 }
-                Component.onCompleted: layoutBar()
+                Component.onCompleted: {
+                    layoutBar();
+                    if (bar.screen)
+                        Ui.bars[bar.screen.name] = bar;
+                }
+                Component.onDestruction: if (bar.screen && Ui.bars[bar.screen.name] === bar)
+                    delete Ui.bars[bar.screen.name]
+                // a widget on this bar, by its id ("mod:<id>"), or null
+                function mod(id) {
+                    for (const row of [barLeft, barRight])
+                        for (let i = 0; i < row.children.length; i++)
+                            if (row.children[i].objectName === "mod:" + id)
+                                return row.children[i];
+                    return null;
+                }
                 Connections {
                     target: Settings.v
                     function onBarLeftChanged() {
                         bar.layoutBar();
                     }
                     function onBarRightChanged() {
+                        bar.layoutBar();
+                    }
+                    function onModOptsChanged() {
+                        bar.layoutBar();
+                    }
+                    function onMainScreenChanged() {
+                        bar.layoutBar();
+                    }
+                }
+                Connections {
+                    target: Quickshell
+                    function onScreensChanged() {
                         bar.layoutBar();
                     }
                 }
@@ -3177,7 +3341,8 @@ in
 
                     SystemClock {
                         id: clock
-                        precision: SystemClock.Minutes
+                        // (every second only while the bar's clock shows seconds)
+                        precision: Settings.opt("clock", "seconds") ? SystemClock.Seconds : SystemClock.Minutes
                     }
                     // SystemClock moves on with a timer, and that timer doesn't count the
                     // time the computer spends asleep, so after waking the clock could be
@@ -3249,7 +3414,7 @@ in
                                     readonly property bool busy: modelData.toplevels.values.length > 0
                                     anchors.verticalCenter: parent.verticalCenter
                                     height: Theme.moduleHeight - 6
-                                    width: on ? height * 1.9 : height
+                                    width: on && Settings.opt("workspaces", "wide") ? height * 1.9 : height
                                     radius: height / 2
                                     color: on ? Theme.accent : wsDotMouse.containsMouse || busy ? Theme.pill : "transparent"
                                     border.width: on || busy ? 0 : 1
@@ -3266,6 +3431,7 @@ in
                                         }
                                     }
                                     Text {
+                                        visible: Settings.opt("workspaces", "numbers")
                                         anchors.centerIn: parent
                                         text: wsDot.modelData.name
                                         color: wsDot.on ? Theme.bg : Theme.text
@@ -3315,7 +3481,7 @@ in
                         Widget {
                             objectName: "mod:theme"
                             anchors.verticalCenter: parent.verticalCenter
-                            icon: "palette"
+                            icon: Settings.opt("theme", "icon").trim() || "palette"     // (its option)
 
                             Row {
                                 spacing: 14
@@ -3429,14 +3595,16 @@ in
                             objectName: "mod:window"
                             anchors.verticalCenter: parent.verticalCenter
                             PanelWindowTitle {
-                                maxWidth: 280
+                                maxWidth: Settings.opt("window", "maxWidth")
+                                what: Settings.opt("window", "what")
                             }
                         }
                         BarSlot {
                             objectName: "mod:date"
                             anchors.verticalCenter: parent.verticalCenter
+                            // (its Format, or your own: its options)
                             PanelClock {
-                                format: "ddd d MMM"
+                                format: Settings.opt("date", "custom").trim() !== "" ? Settings.opt("date", "custom").trim() : Settings.opt("date", "format")
                             }
                         }
                         BarSlot {
@@ -3474,7 +3642,7 @@ in
                             objectName: "mod:launcher"
                             anchors.verticalCenter: parent.verticalCenter
                             PanelButton {
-                                icon: "apps"
+                                icon: Settings.opt("launcher", "icon").trim() || "apps"
                                 tip: "Apps"
                                 clickHandled: true
                                 onClicked: Overlays.toggle("launcher")
@@ -3488,6 +3656,104 @@ in
                             show: SystemTray.items.values.length > 0 || Panels.editMode
                             PanelTray {}
                         }
+                        // ── the newer ones: Quick settings, the recorder, notes (popups of their
+                        // own: QuickSettings.qml, Recorder.qml, Notes.qml), and panel widgets ──
+                        QuickSettings {
+                            objectName: "mod:quick"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Recorder {
+                            objectName: "mod:recorder"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Notes {
+                            objectName: "mod:notes"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        BarSlot {
+                            id: visSlot
+                            objectName: "mod:visualizer"
+                            anchors.verticalCenter: parent.verticalCenter
+                            show: visKid.shown
+                            PanelVisualizer {
+                                id: visKid
+                            }
+                        }
+                        BarSlot {
+                            objectName: "mod:privacy"
+                            anchors.verticalCenter: parent.verticalCenter
+                            show: privKid.shown
+                            PanelPrivacy {
+                                id: privKid
+                            }
+                        }
+                        BarSlot {
+                            objectName: "mod:netspeed"
+                            anchors.verticalCenter: parent.verticalCenter
+                            PanelNetSpeed {}
+                        }
+                        BarSlot {
+                            objectName: "mod:brightness"
+                            anchors.verticalCenter: parent.verticalCenter
+                            PanelBrightness {}
+                        }
+                        // one-click buttons: a screenshot (right-click: the Capture card), the
+                        // clipboard history, the window overview, the colour picker
+                        BarSlot {
+                            objectName: "mod:screenshot"
+                            anchors.verticalCenter: parent.verticalCenter
+                            PanelButton {
+                                readonly property string mode: Settings.opt("screenshot", "mode")
+                                icon: Settings.opt("screenshot", "icon").trim() || "screenshot_region"
+                                tip: (mode === "window" ? "Screenshot a window" : mode === "screen" ? "Screenshot this screen" : "Screenshot: drag an area") + " · right-click: more"
+                                clickHandled: true
+                                onClicked: m => {
+                                    if (m.button === Qt.RightButton)
+                                        Overlays.toggle("capture");
+                                    else if (m.button === Qt.LeftButton)
+                                        Overlays.capture(mode, Number(Settings.opt("screenshot", "delay")) || 0);
+                                }
+                            }
+                        }
+                        BarSlot {
+                            objectName: "mod:clipboard"
+                            anchors.verticalCenter: parent.verticalCenter
+                            PanelButton {
+                                icon: Settings.opt("clipboard", "icon").trim() || "content_paste"
+                                tip: "Clipboard history (Super + C)"
+                                clickHandled: true
+                                onClicked: m => {
+                                    if (m.button === Qt.LeftButton)
+                                        Overlays.toggle("clipboard");
+                                }
+                            }
+                        }
+                        BarSlot {
+                            objectName: "mod:overview"
+                            anchors.verticalCenter: parent.verticalCenter
+                            PanelButton {
+                                icon: Settings.opt("overview", "icon").trim() || "overview"
+                                tip: "Every window (Super + `)"
+                                clickHandled: true
+                                onClicked: m => {
+                                    if (m.button === Qt.LeftButton)
+                                        Overlays.toggle("overview");
+                                }
+                            }
+                        }
+                        BarSlot {
+                            objectName: "mod:picker"
+                            anchors.verticalCenter: parent.verticalCenter
+                            PanelButton {
+                                icon: Settings.opt("picker", "icon").trim() || "colorize"
+                                tip: "Pick a colour from the screen (copied as #rrggbb)"
+                                clickHandled: true
+                                onClicked: m => {
+                                    if (m.button === Qt.LeftButton)
+                                        Overlays.pickColour();
+                                }
+                            }
+                        }
                         BarSlot {
                             objectName: "mod:separator"
                             anchors.verticalCenter: parent.verticalCenter
@@ -3499,7 +3765,7 @@ in
                             anchors.verticalCenter: parent.verticalCenter
                             backed: false
                             PanelSpacer {
-                                length: 16
+                                length: Settings.opt("spacer", "length")
                             }
                         }
                     }
@@ -3750,7 +4016,7 @@ in
                         IconButton {
                             objectName: "mod:settings"
                             anchors.verticalCenter: parent.verticalCenter
-                            icon: "settings"
+                            icon: Settings.opt("settings", "icon").trim() || "settings"     // (its option)
                             iconColor: Settings.open ? Theme.accent : Theme.text
                             tip: "Settings"
                             tipBelow: true
@@ -5863,13 +6129,17 @@ in
                         }
                         // what's playing: title over artist (a little room round it, so in
                         // the Pill style the text doesn't touch its pill's edge)
+                        // (its options: whether, the artist too, and no wider than Longest)
                         Column {
+                            visible: Settings.opt("media", "title")
                             anchors.verticalCenter: parent.verticalCenter
                             leftPadding: 4
                             rightPadding: 4
                             spacing: -1
                             Text {
                                 visible: media.player != undefined
+                                width: Math.min(implicitWidth, Settings.opt("media", "maxWidth"))
+                                elide: Text.ElideRight
                                 text: media.player ? media.player.trackTitle : " "
                                 color: Theme.text
                                 font.family: Theme.font
@@ -5879,7 +6149,9 @@ in
                                 lineHeight: 0.92
                             }
                             Text {
-                                visible: media.player != undefined
+                                visible: media.player != undefined && Settings.opt("media", "artist")
+                                width: Math.min(implicitWidth, Settings.opt("media", "maxWidth"))
+                                elide: Text.ElideRight
                                 text: media.player ? media.player.trackArtist : " "
                                 color: Theme.text
                                 opacity: 0.75
@@ -5918,7 +6190,8 @@ in
                             button: Pill {
                                 icon: notifs.unreadCount > 0 ? "notifications_unread" : "notifications"
                                 iconColor: Theme.yellow
-                                text: notifs.unreadCount
+                                // (its option: nothing at 0, just the bell)
+                                text: Settings.opt("notifications", "hideZero") && notifs.unreadCount === 0 ? "" : notifs.unreadCount
                             }
 
                             Column {
@@ -6402,7 +6675,14 @@ in
                                 icon: battery.glyph
                                 // green bolt while charging, red when low, yellow otherwise
                                 iconColor: battery.pluggedIn ? Theme.green : battery.present && battery.percent <= Settings.v.batteryLow ? Theme.red : Theme.yellow
-                                text: battery.present ? battery.percent + "%" : "--"
+                                // (its option: the time left too, while UPower knows it)
+                                text: {
+                                    if (!battery.present)
+                                        return "--";
+                                    const d = battery.device;
+                                    const t = !Settings.opt("battery", "timeLeft") ? 0 : battery.pluggedIn ? d.timeToFull : d.timeToEmpty;
+                                    return battery.percent + "%" + (t > 0 ? "  ·  " + Math.floor(t / 3600) + ":" + String(Math.floor(t % 3600 / 60)).padStart(2, "0") : "");
+                                }
                             }
 
                             Column {
@@ -6464,6 +6744,7 @@ in
                                 icon: wifi ? "wifi" : wired ? "lan" : "wifi_off"
                                 iconColor: Theme.green
                                 text: wifi ? wifi.name : wired ? "Wired" : "offline"
+                                textMax: Settings.opt("network", "maxWidth")     // (a long Wi-Fi name: …)
                             }
 
                             Column {
@@ -6842,7 +7123,7 @@ in
                         // paused (the one the clock shows: Planner.barTimer)
                         IconButton {
                             anchors.verticalCenter: parent.verticalCenter
-                            visible: Planner.barTimer !== null
+                            visible: Planner.barTimer !== null && Settings.opt("clock", "extras")
                             color: Theme.barStyle === "pill" ? "transparent" : Theme.pill
                             icon: Planner.barTimerPaused ? "play_arrow" : "pause"
                             iconColor: Theme.accent
@@ -6913,8 +7194,10 @@ in
                             ]
 
                             button: Pill {
-                                icon: "device_thermostat"
-                                iconColor: SysMon.cpuTemp >= 85 ? Theme.red : Theme.orange
+                                // (the icon for what it shows: Settings → System monitor, or its options)
+                                readonly property string shows: Settings.v.sysmonBar
+                                icon: shows === "cpu" ? "memory" : shows === "mem" ? "memory_alt" : shows === "gpu" ? "view_in_ar_new" : "device_thermostat"
+                                iconColor: shows === "temp" ? (SysMon.cpuTemp >= 85 ? Theme.red : Theme.orange) : shows === "cpu" ? (SysMon.cpu >= 90 ? Theme.red : Theme.accent) : shows === "mem" ? (SysMon.memPercent >= 90 ? Theme.red : Theme.accent) : Theme.accent
                                 // what it shows: Settings → System monitor
                                 text: {
                                     const m = Settings.v.sysmonBar;
@@ -7423,7 +7706,7 @@ in
                         }
                         // ── Power menu ──
                         Widget {
-                            icon: "power_settings_new"
+                            icon: Settings.opt("power", "icon").trim() || "power_settings_new"     // (its option)
                             anchors.verticalCenter: parent.verticalCenter
                             objectName: "mod:power"     // (Edit desktop: drag it, or off the bar)
 
@@ -7543,6 +7826,9 @@ in
         property var openWidget: null
         // Keep awake (PanelAwake.qml): one switch for every bar and panel; not saved
         property bool keepAwake: false
+        // each screen's bar, by the screen's name (shell.qml), for `quickshell ipc call
+        // bar toggle <widget>`
+        property var bars: ({})
     }
   '';
 
@@ -7852,6 +8138,11 @@ in
                 batteryCritical: 5,
                 // music library folder ("" = ~/Music)
                 musicDir: "",
+                // each bar widget's own options (Edit desktop: pick it, Options): { id: { key: value } },
+                // only the ones you've changed; the rest are the defaults in barMods below
+                modOpts: ({}),
+                // the main screen, for widgets set to show only there ("" = the first one)
+                mainScreen: "",
                 // downloading songs (the music popup's Download tab): yt-dlp's options
                 // ("" = -f "bestaudio" --extract-audio --audio-format flac --audio-quality 0
                 // --embed-thumbnail --embed-metadata --add-metadata), the folder ("" = the
@@ -7913,43 +8204,259 @@ in
         // id, name, icon, and the side it goes to when added without dragging
         readonly property var barMods: [
             // ── what's going on ──
-            { id: "clock", label: "Clock", icon: "schedule", side: "right", group: "Info", page: "general", desc: "The time, and its timer" },
-            { id: "date", label: "Date", icon: "calendar_today", side: "right", group: "Info", page: "general", desc: "Day and date" },
-            { id: "weather", label: "Weather", icon: "partly_cloudy_day", side: "right", group: "Info", page: "general", desc: "Now, and the week in its popup" },
-            { id: "window", label: "Window title", icon: "select_window", side: "left", group: "Info", page: "", desc: "The window you're in" },
-            { id: "workspaces", label: "Workspaces", icon: "view_week", side: "left", group: "Info", page: "docks", desc: "A dot each; click or scroll" },
-            { id: "notifications", label: "Notifications", icon: "notifications", side: "right", group: "Info", page: "notifications", desc: "The list, and Do not disturb" },
-            { id: "sysmon", label: "System monitor", icon: "monitoring", side: "right", group: "Info", page: "sysmon", desc: "CPU, memory, temperature" },
+            { id: "clock", label: "Clock", icon: "schedule", side: "right", group: "Info", page: "general", desc: "The time, and its timer", both: true, opts: [
+                { key: "clock24", label: "24-hour", type: "bool", def: false, global: true },
+                { key: "clockDate", label: "Date", type: "bool", def: false, global: true },
+                { key: "seconds", label: "Seconds", type: "bool", def: false },
+                { key: "extras", label: "Next event and timer", type: "bool", def: true }
+            ] },
+            { id: "date", label: "Date", icon: "calendar_today", side: "right", group: "Info", page: "general", desc: "Day and date", both: true, opts: [
+                { key: "format", label: "Format", type: "choice", def: "ddd d MMM", choices: [["ddd d MMM", "Wed 3 Dec"], ["ddd, MMM d", "Wed, Dec 3"], ["dddd", "Wednesday"], ["M/d", "12/3"], ["yyyy-MM-dd", "2026-12-03"]] },
+                { key: "custom", label: "Or your own", type: "text", def: "", hint: "e.g. dddd d MMMM", mono: true }
+            ] },
+            { id: "weather", label: "Weather", icon: "partly_cloudy_day", side: "right", group: "Info", page: "general", desc: "Now, and the week in its popup", both: true },
+            { id: "window", label: "Window title", icon: "select_window", side: "left", group: "Info", page: "", desc: "The window you're in", both: true, opts: [
+                { key: "maxWidth", label: "Longest", type: "number", def: 280, from: 80, to: 600, step: 10, suffix: " px" },
+                { key: "what", label: "Says", type: "choice", def: "title", choices: [["title", "Its title"], ["app", "The app"]] }
+            ] },
+            { id: "workspaces", label: "Workspaces", icon: "view_week", side: "left", group: "Info", page: "docks", desc: "A dot each; click or scroll", opts: [
+                { key: "numbers", label: "Numbers", type: "bool", def: true },
+                { key: "wide", label: "The one you're on wider", type: "bool", def: true }
+            ] },
+            { id: "notifications", label: "Notifications", icon: "notifications", side: "right", group: "Info", page: "notifications", desc: "The list, and Do not disturb", both: true, opts: [
+                { key: "hideZero", label: "No 0", type: "bool", def: false }
+            ] },
+            { id: "sysmon", label: "System monitor", icon: "monitoring", side: "right", group: "Info", page: "sysmon", desc: "CPU, memory, temperature", both: true, opts: [
+                { key: "sysmonBar", label: "Shows", type: "choice", def: "temp", global: true, choices: [["temp", "CPU temp"], ["cpu", "CPU %"], ["mem", "Memory %"], ["gpu", "GPU %"]] }
+            ] },
+            { id: "netspeed", label: "Net speed", icon: "swap_vert", side: "right", group: "Info", page: "network", desc: "Down and up, each second", opts: [
+                { key: "show", label: "Shows", type: "choice", def: "both", choices: [["both", "Both"], ["down", "Down"], ["up", "Up"]] },
+                { key: "units", label: "In", type: "choice", def: "bytes", choices: [["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mb/s)"]] },
+                { key: "layout", label: "Laid out", type: "choice", def: "row", choices: [["row", "Side by side"], ["stack", "Stacked"]] },
+                { key: "graph", label: "Graph", type: "bool", def: false },
+                { key: "iface", label: "Interface", type: "text", def: "", hint: "all of them (or e.g. wlan0)", mono: true, width: 170 }
+            ] },
+            { id: "privacy", label: "Privacy", icon: "privacy_tip", side: "right", group: "Info", page: "", desc: "Who's using the mic, camera, screen", opts: [
+                { key: "what", label: "Watches", type: "set", def: ["mic", "camera", "screen"], choices: [["mic", "Microphone"], ["camera", "Camera"], ["screen", "Screen"]] },
+                { key: "style", label: "As", type: "choice", def: "icons", choices: [["icons", "Icons"], ["dots", "Dots"]] }
+            ] },
             // ── media ──
             { id: "music", label: "Music player", icon: "album", side: "left", group: "Media", page: "media", desc: "Your music library" },
-            { id: "media", label: "Media controls", icon: "skip_next", side: "left", group: "Media", page: "media", desc: "⏮ ⏯ ⏭ and what's playing" },
-            { id: "volume", label: "Volume", icon: "volume_up", side: "right", group: "Media", page: "sound", desc: "Output, apps, devices" },
-            { id: "mic", label: "Microphone", icon: "mic", side: "right", group: "Media", page: "sound", desc: "Click to mute, scroll for level" },
+            { id: "media", label: "Media controls", icon: "skip_next", side: "left", group: "Media", page: "media", desc: "⏮ ⏯ ⏭ and what's playing", opts: [
+                { key: "title", label: "What's playing", type: "bool", def: true },
+                { key: "artist", label: "Artist", type: "bool", def: true },
+                { key: "maxWidth", label: "Longest", type: "number", def: 220, from: 80, to: 500, step: 10, suffix: " px" }
+            ] },
+            { id: "volume", label: "Volume", icon: "volume_up", side: "right", group: "Media", page: "sound", desc: "Output, apps, devices", both: true },
+            { id: "mic", label: "Microphone", icon: "mic", side: "right", group: "Media", page: "sound", desc: "Click to mute, scroll for level", both: true },
+            { id: "visualizer", label: "Visualizer", icon: "graphic_eq", side: "left", group: "Media", page: "", desc: "What's playing, as bars (cava)", opts: [
+                { key: "style", label: "Style", type: "choice", def: "bars", choices: [["bars", "Bars"], ["wave", "Wave"]] },
+                { key: "bars", label: "Bars", type: "number", def: 16, from: 6, to: 64, step: 2 },
+                { key: "barWidth", label: "Bar width", type: "number", def: 3, from: 1, to: 10, suffix: " px" },
+                { key: "gap", label: "Gap", type: "number", def: 2, from: 0, to: 8, suffix: " px" },
+                { key: "height", label: "Height", type: "number", def: 80, from: 30, to: 100, step: 5, suffix: "%" },
+                { key: "mirror", label: "From the middle", type: "bool", def: false },
+                { key: "rounded", label: "Rounded", type: "bool", def: true },
+                { key: "color", label: "Color", type: "choice", def: "accent", choices: [["accent", "Accent"], ["text", "Plain"], ["fade", "Fading"], ["rainbow", "Rainbow"]] },
+                { key: "smooth", label: "Smoothing", type: "number", def: 77, from: 0, to: 100, step: 1 },
+                { key: "fps", label: "Frames", type: "choice", def: 60, choices: [[30, "30/s"], [60, "60/s"], [144, "144/s"]] },
+                { key: "runs", label: "Runs", type: "choice", def: "playing", choices: [["playing", "While playing"], ["always", "Always"]] },
+                { key: "idle", label: "Nothing playing", type: "choice", def: "flat", choices: [["flat", "Flat"], ["hide", "Hidden"]] }
+            ] },
             // ── the computer ──
-            { id: "network", label: "Network", icon: "wifi", side: "right", group: "System", page: "network", desc: "Wi-Fi and wired" },
+            { id: "network", label: "Network", icon: "wifi", side: "right", group: "System", page: "network", desc: "Wi-Fi and wired", both: true, opts: [
+                { key: "maxWidth", label: "Longest name", type: "number", def: 160, from: 60, to: 360, step: 10, suffix: " px" }
+            ] },
             { id: "bluetooth", label: "Bluetooth", icon: "bluetooth", side: "right", group: "System", page: "bluetooth", desc: "Devices, pairing" },
-            { id: "battery", label: "Battery", icon: "battery_full", side: "right", group: "System", page: "power", desc: "Charge and time left" },
-            { id: "powerprofile", label: "Power profile", icon: "bolt", side: "right", group: "System", page: "power", desc: "Saver · balanced · performance" },
-            { id: "scheduler", label: "CPU scheduler", icon: "memory", side: "right", group: "System", page: "scheduler", desc: "Which sched_ext scheduler is running" },
+            { id: "battery", label: "Battery", icon: "battery_full", side: "right", group: "System", page: "power", desc: "Charge and time left", both: true, opts: [
+                { key: "timeLeft", label: "Time left", type: "bool", def: false }
+            ] },
+            { id: "powerprofile", label: "Power profile", icon: "bolt", side: "right", group: "System", page: "power", desc: "Saver · balanced · performance", both: true, opts: [
+                { key: "name", label: "Its name", type: "bool", def: false }
+            ] },
+            { id: "scheduler", label: "CPU scheduler", icon: "memory", side: "right", group: "System", page: "scheduler", desc: "Which sched_ext scheduler is running", both: true },
             { id: "display", label: "Display", icon: "brightness_6", side: "left", group: "System", page: "display", desc: "Brightness, night light, filters" },
-            { id: "power", label: "Power", icon: "power_settings_new", side: "right", group: "System", page: "power", desc: "Lock, log out, restart, off" },
+            { id: "brightness", label: "Brightness", icon: "brightness_medium", side: "right", group: "System", page: "display", desc: "Scroll for brighter or dimmer", both: true },
+            { id: "power", label: "Power", icon: "power_settings_new", side: "right", group: "System", page: "power", desc: "Lock, log out, restart, off", opts: [
+                { key: "icon", label: "Icon", type: "text", def: "power_settings_new", hint: "a Material Symbols name", mono: true }
+            ] },
             // ── switches ──
+            { id: "quick", label: "Quick settings", icon: "tune", side: "right", group: "Switches", page: "", desc: "Tiles and sliders in one popup", opts: [
+                { key: "button", label: "In the bar", type: "choice", def: "icon", choices: [["icon", "Its icon"], ["status", "Status icons"]] },
+                { key: "tiles", label: "Tiles", type: "set", def: ["wifi", "bluetooth", "dnd", "night", "awake", "mic", "profile", "record", "shot"], choices: [["wifi", "Wi-Fi"], ["bluetooth", "Bluetooth"], ["dnd", "Do not disturb"], ["night", "Night light"], ["awake", "Keep awake"], ["mic", "Microphone"], ["profile", "Power"], ["record", "Record"], ["shot", "Screenshot"], ["picker", "Colour"], ["clipboard", "Clipboard"]] },
+                { key: "tileText", label: "Tiles show", type: "choice", def: "full", choices: [["full", "Name and state"], ["name", "Name"], ["icon", "Icon"]] },
+                { key: "columns", label: "Across", type: "number", def: 3, from: 1, to: 6 },
+                { key: "sliders", label: "Sliders", type: "set", def: ["volume", "brightness"], choices: [["volume", "Volume"], ["mic", "Microphone"], ["brightness", "Brightness"]] },
+                { key: "header", label: "Title", type: "bool", def: true },
+                { key: "icon", label: "Icon", type: "text", def: "tune", hint: "a Material Symbols name", mono: true }
+            ] },
             { id: "dnd", label: "Do not disturb", icon: "notifications_off", side: "right", group: "Switches", page: "notifications", desc: "No popups or sounds" },
             { id: "night", label: "Night light", icon: "nightlight", side: "right", group: "Switches", page: "display", desc: "Warmer screen; scroll for warmth" },
             { id: "awake", label: "Keep awake", icon: "coffee", side: "right", group: "Switches", page: "", desc: "No dimming, locking or sleep" },
-            { id: "theme", label: "Theme", icon: "palette", side: "right", group: "Switches", page: "themes", desc: "Themes and wallpapers" },
+            { id: "theme", label: "Theme", icon: "palette", side: "right", group: "Switches", page: "themes", desc: "Themes and wallpapers", opts: [
+                { key: "icon", label: "Icon", type: "text", def: "palette", hint: "a Material Symbols name", mono: true }
+            ] },
             // ── apps ──
-            { id: "launcher", label: "Apps", icon: "apps", side: "left", group: "Apps", page: "", desc: "The app launcher (Super + Tab)" },
+            { id: "launcher", label: "Apps", icon: "apps", side: "left", group: "Apps", page: "", desc: "The app launcher (Super + Tab)", opts: [
+                { key: "icon", label: "Icon", type: "text", def: "apps", hint: "a Material Symbols name", mono: true }
+            ] },
             { id: "tray", label: "Tray", icon: "more_horiz", side: "right", group: "Apps", page: "", desc: "Apps' tray icons" },
             { id: "dockpins", label: "Dock pins", icon: "push_pin", side: "right", group: "Apps", page: "docks", desc: "Keep the docks out" },
-            { id: "settings", label: "Settings", icon: "settings", side: "left", group: "Apps", page: "themes", desc: "This shell's settings" },
+            { id: "settings", label: "Settings", icon: "settings", side: "left", group: "Apps", page: "themes", desc: "This shell's settings", opts: [
+                { key: "icon", label: "Icon", type: "text", def: "settings", hint: "a Material Symbols name", mono: true }
+            ] },
+            // ── tools ──
+            { id: "recorder", label: "Screen recorder", icon: "screen_record", side: "right", group: "Tools", page: "", desc: "Record the screen; click again to stop", opts: [
+                { key: "source", label: "Records", type: "choice", def: "screen", choices: [["screen", "The screen"], ["area", "An area"], ["portal", "A window"]] },
+                { key: "audio", label: "Sound", type: "choice", def: "desktop", choices: [["none", "None"], ["desktop", "Desktop"], ["mic", "Mic"], ["both", "Both"]] },
+                { key: "fps", label: "Frame rate", type: "choice", def: 60, choices: [[30, "30"], [60, "60"], [120, "120"], [144, "144"]] },
+                { key: "quality", label: "Quality", type: "choice", def: "very_high", choices: [["medium", "Medium"], ["high", "High"], ["very_high", "Very high"], ["ultra", "Ultra"]] },
+                { key: "codec", label: "Codec", type: "choice", def: "auto", choices: [["auto", "Auto"], ["h264", "H.264"], ["hevc", "HEVC"], ["av1", "AV1"]] },
+                { key: "format", label: "File", type: "choice", def: "mp4", choices: [["mp4", "MP4"], ["mkv", "MKV"]] },
+                { key: "cursor", label: "Mouse pointer", type: "bool", def: true },
+                { key: "delay", label: "Delay", type: "choice", def: 0, choices: [[0, "None"], [3, "3 s"], [5, "5 s"], [10, "10 s"]] },
+                { key: "folder", label: "Folder", type: "text", def: "", hint: "~/Videos/Recordings", width: 190 },
+                { key: "recent", label: "Recent ones shown", type: "number", def: 3, from: 0, to: 8 },
+                { key: "idle", label: "Not recording", type: "choice", def: "show", choices: [["show", "Shown"], ["hide", "Hidden"]] },
+                { key: "click", label: "A click while recording", type: "choice", def: "stop", choices: [["stop", "Stops"], ["pause", "Pauses"], ["open", "Opens it"]] },
+                { key: "icon", label: "Icon", type: "text", def: "screen_record", hint: "a Material Symbols name", mono: true }
+            ] },
+            { id: "notes", label: "Notes", icon: "sticky_note_2", side: "right", group: "Tools", page: "", desc: "A scratchpad, saved as you type", opts: [
+                { key: "button", label: "In the bar", type: "choice", def: "icon", choices: [["icon", "Its icon"], ["line", "The first line"]] },
+                { key: "maxWidth", label: "Longest", type: "number", def: 200, from: 60, to: 500, step: 10, suffix: " px" },
+                { key: "pages", label: "Pages", type: "number", def: 1, from: 1, to: 9 },
+                { key: "width", label: "Width", type: "number", def: 380, from: 240, to: 800, step: 10, suffix: " px" },
+                { key: "height", label: "Height", type: "number", def: 280, from: 120, to: 800, step: 10, suffix: " px" },
+                { key: "mono", label: "Monospace", type: "bool", def: false },
+                { key: "icon", label: "Icon", type: "text", def: "sticky_note_2", hint: "a Material Symbols name", mono: true }
+            ] },
+            { id: "screenshot", label: "Screenshot", icon: "screenshot_region", side: "right", group: "Tools", page: "overlays", desc: "One click; right-click for more", opts: [
+                { key: "mode", label: "A click takes", type: "choice", def: "region", choices: [["region", "An area"], ["window", "A window"], ["screen", "The screen"]] },
+                { key: "delay", label: "Delay", type: "choice", def: 0, choices: [[0, "None"], [3, "3 s"], [5, "5 s"], [10, "10 s"]] },
+                { key: "icon", label: "Icon", type: "text", def: "screenshot_region", hint: "a Material Symbols name", mono: true }
+            ] },
+            { id: "clipboard", label: "Clipboard", icon: "content_paste", side: "right", group: "Tools", page: "overlays", desc: "What you copied (Super + C)", opts: [
+                { key: "icon", label: "Icon", type: "text", def: "content_paste", hint: "a Material Symbols name", mono: true }
+            ] },
+            { id: "overview", label: "Overview", icon: "overview", side: "left", group: "Tools", page: "overlays", desc: "Every window (Super + `)", opts: [
+                { key: "icon", label: "Icon", type: "text", def: "overview", hint: "a Material Symbols name", mono: true }
+            ] },
+            { id: "picker", label: "Colour picker", icon: "colorize", side: "right", group: "Tools", page: "", desc: "Copies the colour you click", opts: [
+                { key: "icon", label: "Icon", type: "text", def: "colorize", hint: "a Material Symbols name", mono: true }
+            ] },
             // ── layout ──
             { id: "separator", label: "Separator", icon: "more_vert", side: "left", group: "Layout", page: "", desc: "A thin line between widgets" },
-            { id: "spacer", label: "Space", icon: "space_bar", side: "left", group: "Layout", page: "", desc: "A gap" }
+            { id: "spacer", label: "Space", icon: "space_bar", side: "left", group: "Layout", page: "", desc: "A gap", opts: [
+                { key: "length", label: "Width", type: "number", def: 16, from: 4, to: 120, step: 2, suffix: " px" }
+            ] }
         ]
-        readonly property var barGroups: ["Info", "Media", "System", "Switches", "Apps", "Layout"]
+        readonly property var barGroups: ["Info", "Media", "System", "Switches", "Apps", "Tools", "Layout"]
         function barMod(id) {
             return barMods.find(m => m.id === id);
+        }
+
+        // ── a bar widget's own options ──
+        // Each widget's in barMods (`opts`); these few go for every one. An option is
+        // { key, label, type: "bool" | "choice" | "number" | "text" | "set" (some of the
+        // choices: a list), def, choices: [[value, label]...], from, to, step, suffix, hint }; `global`: it's one of the settings
+        // above, shared with its Settings page, not the widget's own. `when(m)`: only
+        // for some widgets. Picked in Edit desktop (ModOptions.qml).
+        readonly property var modCommon: [
+            {
+                key: "look",
+                label: "Shows",
+                type: "choice",
+                def: "both",
+                choices: [["both", "Icon and text"], ["icon", "Icon"], ["text", "Text"]],
+                when: m => !!m.both
+            },
+            {
+                key: "tint",
+                label: "Icon color",
+                type: "choice",
+                def: "auto",
+                choices: [["auto", "Its own"], ["accent", "Accent"], ["text", "Plain"], ["dim", "Faint"]],
+                when: m => !["separator", "spacer", "visualizer", "privacy"].includes(m.id)
+            },
+            {
+                key: "screens",
+                label: "Screens",
+                type: "choice",
+                def: "all",
+                choices: [["all", "Every one"], ["main", "The main one"], ["others", "The others"]],
+                when: m => Quickshell.screens.length > 1
+            }
+        ]
+        // the options a widget has: the common ones that apply, then its own
+        function modOptions(id) {
+            const m = barMod(id);
+            if (!m)
+                return [];
+            return modCommon.filter(o => !o.when || o.when(m)).concat(m.opts || []);
+        }
+        function optDef(id, key) {
+            const o = modOptions(id).find(x => x.key === key) || modCommon.find(x => x.key === key);
+            return o ? o.def : undefined;
+        }
+        // what an option is: what you set, else its default
+        function opt(id, key) {
+            const o = modOptions(id).find(x => x.key === key);
+            if (o && o.global)
+                return adapter[key];
+            const mine = adapter.modOpts[id];
+            if (mine && mine[key] !== undefined)
+                return mine[key];
+            return optDef(id, key);
+        }
+        function setOpt(id, key, value) {
+            const o = modOptions(id).find(x => x.key === key);
+            if (o && o.global) {
+                adapter[key] = value;
+                return;
+            }
+            const all = Object.assign({}, adapter.modOpts);
+            const mine = Object.assign({}, all[id] || {});
+            if (JSON.stringify(value) === JSON.stringify(optDef(id, key)))
+                delete mine[key];
+            else
+                mine[key] = value;
+            if (Object.keys(mine).length > 0)
+                all[id] = mine;
+            else
+                delete all[id];
+            adapter.modOpts = all;
+        }
+        // back to the defaults (its own options; shared settings stay)
+        function resetOpts(id) {
+            const all = Object.assign({}, adapter.modOpts);
+            delete all[id];
+            adapter.modOpts = all;
+        }
+        function optsChanged(id) {
+            return !!adapter.modOpts[id];
+        }
+        // the bar widget something's in: "mod:<id>" on its outermost item ("" = not on
+        // the bar, e.g. in a panel)
+        function modIdOf(item) {
+            for (let p = item ? item.parent : null; p; p = p.parent)
+                if (p.objectName && p.objectName.startsWith("mod:"))
+                    return p.objectName.slice(4);
+            return "";
+        }
+        // an icon's color, after a widget's Icon color option
+        function tinted(tint, own) {
+            return tint === "accent" ? Theme.accent : tint === "text" ? Theme.text : tint === "dim" ? Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.55) : own;
+        }
+        // whether a widget set to some screens shows on this one
+        function isMainScreen(screen) {
+            if (!screen)
+                return true;
+            const main = adapter.mainScreen !== "" && Quickshell.screens.some(s => s.name === adapter.mainScreen) ? adapter.mainScreen : (Quickshell.screens.length > 0 ? Quickshell.screens[0].name : "");
+            return screen.name === main;
+        }
+        function showsOn(id, screen) {
+            const s = opt(id, "screens");
+            return s === "main" ? isMainScreen(screen) : s === "others" ? !isMainScreen(screen) : true;
         }
         function onBar(id) {
             return adapter.barLeft.includes(id) || adapter.barRight.includes(id);
@@ -8159,6 +8666,8 @@ in
                 property int batteryLow: root.defaults.batteryLow
                 property int batteryCritical: root.defaults.batteryCritical
                 property string musicDir: root.defaults.musicDir
+                property var modOpts: root.defaults.modOpts
+                property string mainScreen: root.defaults.mainScreen
                 property string ytdlpOptions: root.defaults.ytdlpOptions
                 property string downloadDir: root.defaults.downloadDir
                 property string downloadName: root.defaults.downloadName
@@ -8206,8 +8715,9 @@ in
         }
         // the same, with a leading zero on 12-hour times (the bar's clock)
         // and the day before it, if you want that (Settings → Clock & weather)
-        function clockTime(d) {
-            return (adapter.clockDate ? Qt.formatDateTime(d, "ddd d") + "  " : "") + Qt.formatDateTime(d, adapter.clock24 ? "HH:mm" : "hh:mm AP");
+        // (seconds: the bar's clock, when its option says)
+        function clockTime(d, seconds) {
+            return (adapter.clockDate ? Qt.formatDateTime(d, "ddd d") + "  " : "") + Qt.formatDateTime(d, adapter.clock24 ? (seconds ? "HH:mm:ss" : "HH:mm") : (seconds ? "hh:mm:ss AP" : "hh:mm AP"));
         }
         // animation times in ms, scaled by animScale
         function ms(t) {
@@ -8289,6 +8799,7 @@ in
             { id: "power", group: "system", label: "Power", icon: "battery_charging_full", caption: "Power mode, battery" },
             { id: "sysmon", group: "system", label: "System monitor", icon: "monitoring", caption: "The bar's readout and graph" },
             { id: "overlays", group: "system", label: "Launcher & keys", icon: "keyboard_command_key", caption: "The launcher, clipboard history, the volume pill, shortcuts" },
+            { id: "advanced", group: "system", label: "Every setting", icon: "tune", caption: "All of them by name · search, reset one, export or import" },
             { id: "about", group: "system", label: "About", icon: "info", caption: "System info" }
         ]
         // ("dock" and "workspaces" are the two halves of Docks)
@@ -8700,6 +9211,7 @@ in
                                 general: generalPage,
                                 scheduler: schedulerPage,
                                 overlays: overlaysPage,
+                                advanced: advancedPage,
                                 about: aboutPage
                             })[win.page.id]
                     }
@@ -8851,6 +9363,10 @@ in
         Component {
             id: overlaysPage
             SetOverlays {}
+        }
+        Component {
+            id: advancedPage
+            SetAdvanced {}
         }
         Component {
             id: aboutPage
@@ -9080,6 +9596,10 @@ in
         property bool live: true
         property color tint: Theme.accent
         property int sliderWidth: 220
+        // the number's room, and which side of it it keeps to (a compact one, like a
+        // bar widget's options: up against the slider)
+        property int valueWidth: 58
+        property bool valueLeft: false
         readonly property bool pressed: slider.pressed
         readonly property real shown: slider.value
 
@@ -9104,8 +9624,8 @@ in
         }
         Text {
             anchors.verticalCenter: parent.verticalCenter
-            width: 58
-            horizontalAlignment: Text.AlignRight
+            width: Math.max(root.valueWidth, root.valueLeft ? implicitWidth : 0)
+            horizontalAlignment: root.valueLeft ? Text.AlignLeft : Text.AlignRight
             text: (slider.value * root.factor).toFixed(root.decimals) + root.suffix
             color: Theme.text
             font.family: Theme.font
@@ -10076,7 +10596,7 @@ in
         // list of them, with each one's settings page, is Settings.barMods)
         SetSection {
             title: "Widgets"
-            caption: "Drag to reorder, between sides, or off · click one for its settings"
+            caption: "Drag to reorder, between sides, or off · click one for its options"
             actions: Row {
                 spacing: 6
                 SetButton {
@@ -10102,6 +10622,8 @@ in
                 width: parent.width
                 height: zones.height
 
+                // the one clicked: its options in the card below the board
+                property string picked: ""
                 property string dragId: ""
                 property point dragAt: Qt.point(0, 0)
                 readonly property var spot: dragId !== "" ? spotAt(dragAt) : null
@@ -10237,6 +10759,8 @@ in
                                         radius: 16
                                         opacity: board.dragId === modelData ? 0.3 : zone.zid === "off" ? 0.7 : 1
                                         color: chipMouse.containsMouse ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.2) : Theme.pill
+                                        border.width: board.picked === modelData ? 2 : 0
+                                        border.color: Theme.accent
                                         Row {
                                             id: chipRow
                                             anchors.centerIn: parent
@@ -10278,7 +10802,7 @@ in
                                                 if (board.dragId !== "")
                                                     board.drop();
                                                 else
-                                                    Settings.page = (chip.m && chip.m.page) || "bar";
+                                                    board.picked = board.picked === chip.modelData ? "" : chip.modelData;
                                             }
                                             onCanceled: board.dragId = ""
                                         }
@@ -10330,6 +10854,78 @@ in
                             font.pixelSize: 12
                             font.weight: 700
                         }
+                    }
+                }
+            }
+            // ── the clicked one: its options (ModOptions.qml, as in Edit desktop) ──
+            Rectangle {
+                readonly property var m: board.picked !== "" ? Settings.barMod(board.picked) : null
+                visible: !!m
+                width: parent.width
+                height: visible ? pickedCol.height + 24 : 0
+                radius: 12
+                color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.07)
+                border.width: 1
+                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.3)
+                Column {
+                    id: pickedCol
+                    x: 12
+                    y: 12
+                    width: parent.width - 24
+                    spacing: 10
+                    Item {
+                        width: parent.width
+                        height: 30
+                        Row {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: parent.parent.parent.parent.m ? parent.parent.parent.parent.m.icon : ""
+                                color: Theme.accent
+                                font.family: Theme.iconFont
+                                font.pixelSize: 18
+                                font.variableAxes: Theme.iconAxes
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: parent.parent.parent.parent.m ? parent.parent.parent.parent.m.label + "  ·  " + parent.parent.parent.parent.m.desc : ""
+                                color: Theme.text
+                                font.family: Theme.font
+                                font.pixelSize: 13
+                                font.weight: 700
+                            }
+                        }
+                        Row {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6
+                            SetButton {
+                                readonly property var m: Settings.barMod(board.picked)
+                                visible: !!m && m.page !== ""
+                                icon: "settings"
+                                text: "Its settings"
+                                onClicked: Settings.page = m.page
+                            }
+                            IconButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                icon: "close"
+                                tip: "Close"
+                                onClicked: board.picked = ""
+                            }
+                        }
+                    }
+                    ModOptions {
+                        width: parent.width
+                        modId: board.picked
+                    }
+                    Text {
+                        visible: Settings.modOptions(board.picked).length === 0
+                        text: "Nothing to set for this one."
+                        color: Theme.text
+                        opacity: 0.55
+                        font.family: Theme.font
+                        font.pixelSize: 12
                     }
                 }
             }
@@ -12726,6 +13322,13 @@ in
         signal clicked(var mouse)
         signal scrolled(int steps)
 
+        // on the main bar: its widget's options (Edit desktop: pick it, Options): icon and
+        // text, just one, and the icon's color
+        readonly property string modId: Settings.modIdOf(item)
+        readonly property string look: modId !== "" ? Settings.opt(modId, "look") : "both"
+        readonly property bool showIcon: item.icon !== "" && (look !== "text" || item.text === "")
+        readonly property bool showText: item.text !== "" && (look !== "icon" || item.icon === "")
+
         // from the group it's in
         readonly property bool vertical: !!parent && parent.vertical === true
         readonly property int size: !!parent && parent.size ? parent.size : 32
@@ -12734,8 +13337,8 @@ in
         readonly property int iconPx: !!parent && parent.iconPx ? parent.iconPx : Math.round(size * 0.45)
         readonly property int textPx: !!parent && parent.textPx ? parent.textPx : vertical ? Math.round(size * 0.26) : Math.round(size * 0.34)
 
-        implicitWidth: vertical ? inner : Math.max(inner, content.implicitWidth + (text !== "" ? 16 : 0))
-        implicitHeight: vertical ? Math.max(inner, content.implicitHeight + (text !== "" ? 10 : 0)) : inner
+        implicitWidth: vertical ? inner : Math.max(inner, content.implicitWidth + (showText ? 16 : 0))
+        implicitHeight: vertical ? Math.max(inner, content.implicitHeight + (showText ? 10 : 0)) : inner
 
         // on (a toggle): a faint accent behind it
         Rectangle {
@@ -12770,15 +13373,15 @@ in
             }
 
             Text {
-                visible: item.icon !== ""
+                visible: item.showIcon
                 text: item.icon
-                color: item.iconColor
+                color: Settings.tinted(item.modId !== "" ? Settings.opt(item.modId, "tint") : "auto", item.iconColor)
                 font.family: Theme.iconFont
                 font.pixelSize: item.iconPx
                 font.variableAxes: Theme.iconAxes
             }
             Text {
-                visible: item.text !== ""
+                visible: item.showText
                 text: item.text
                 width: item.textMax > 0 && !item.vertical ? Math.min(implicitWidth, item.textMax) : implicitWidth
                 elide: Text.ElideRight
@@ -13338,11 +13941,17 @@ in
                 dnd: { label: "Do not disturb", type: "PanelDnd", icon: "notifications_off", fields: [] },
                 night: { label: "Night light", type: "PanelNight", icon: "nightlight", fields: [] },
                 power: { label: "Power profile", type: "PanelPowerProfile", icon: "bolt", fields: [] },
-                scheduler: { label: "CPU scheduler", type: "PanelScheduler", icon: "memory", fields: [] }
+                scheduler: { label: "CPU scheduler", type: "PanelScheduler", icon: "memory", fields: [] },
+                // (Net speed, Privacy, Visualizer and Record go by the bar widget's options)
+                brightness: { label: "Brightness", type: "PanelBrightness", icon: "brightness_medium", fields: [] },
+                netspeed: { label: "Net speed", type: "PanelNetSpeed", icon: "swap_vert", fields: [] },
+                privacy: { label: "Privacy", type: "PanelPrivacy", icon: "privacy_tip", fields: [] },
+                visualizer: { label: "Visualizer", type: "PanelVisualizer", icon: "graphic_eq", fields: [] },
+                recorder: { label: "Record", type: "PanelRecorder", icon: "screen_record", fields: [] }
             })
         // the order in Edit desktop's drawer and Settings: things to run, what's going on,
         // switches, then layout
-        readonly property var kindOrder: ["button", "command", "text", "clock", "workspaces", "window", "media", "weather", "volume", "mic", "battery", "cpu", "memory", "tray", "awake", "dnd", "night", "power", "scheduler", "spacer", "separator"]
+        readonly property var kindOrder: ["button", "command", "text", "clock", "workspaces", "window", "media", "visualizer", "weather", "volume", "mic", "brightness", "battery", "cpu", "memory", "netspeed", "privacy", "tray", "awake", "dnd", "night", "power", "scheduler", "recorder", "spacer", "separator"]
 
         function newWidget(kind) {
             const w = { kind: kind, section: "start" };
@@ -16457,6 +17066,9 @@ in
         readonly property var selMod: selected !== "" ? Settings.barMod(selected) : null
         readonly property bool selFirst: Settings.v.barLeft.indexOf(selected) === 0 || (Settings.v.barLeft.length === 0 && Settings.v.barRight.indexOf(selected) === 0)
         readonly property bool selLast: Settings.v.barRight.length > 0 ? Settings.v.barRight.indexOf(selected) === Settings.v.barRight.length - 1 : Settings.v.barLeft.indexOf(selected) === Settings.v.barLeft.length - 1
+        // its options open under it (ModOptions.qml); stays open as you pick others
+        property bool selOpts: false
+        readonly property bool selHasOpts: selected !== "" && Settings.modOptions(selected).length > 0
         function select(id) {
             selected = id;
             selItem = id !== "" ? itemOf(id) : null;
@@ -16776,7 +17388,7 @@ in
             x: Math.max(8, Math.min(ed.width - width - 8, ed.body.x + ed.body.width / 2 - width / 2))
             y: ed.body.y + ed.body.height + 12
             // as wide as its buttons until you open the bar's options or the drawer
-            width: ed.barOpts || ed.drawerOpen ? Math.min(840, ed.width - 16) : head.implicitWidth + 20
+            width: ed.barOpts || ed.drawerOpen || (ed.selOpts && ed.selHasOpts) ? Math.min(840, ed.width - 16) : head.implicitWidth + 20
             spacing: 8
 
             Card {
@@ -16952,6 +17564,15 @@ in
                                 tip: "To the other side (Shift + ←/→)"
                                 onClicked: Settings.flipMod(ed.selected)
                             }
+                            // what it shows, how, on which screens (ModOptions.qml, below)
+                            SetButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: ed.selHasOpts
+                                icon: ed.selOpts ? "expand_less" : "tune"
+                                text: "Options"
+                                accent: ed.selOpts
+                                onClicked: ed.selOpts = !ed.selOpts
+                            }
                             SetButton {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: !!ed.selMod && ed.selMod.page !== ""
@@ -16974,6 +17595,16 @@ in
                                 onClicked: ed.select("")
                             }
                         }
+                    }
+
+                    // the picked widget's options
+                    Sep {
+                        visible: ed.selOpts && ed.selHasOpts
+                    }
+                    ModOptions {
+                        visible: ed.selOpts && ed.selHasOpts
+                        width: parent.width
+                        modId: ed.selected
                     }
 
                     // ── Bar ▾: how it looks ──
@@ -17875,6 +18506,22 @@ in
             {"page": "general", "sub": "", "section": "Weather", "label": "Weather", "desc": "", "kind": "section", "keys": ""},
             {"page": "general", "sub": "", "section": "Weather", "label": "Place", "desc": ",  · Not set", "kind": "row", "keys": ""},
             {"page": "general", "sub": "", "section": "Weather", "label": "Units", "desc": "°F · mph · in · °C · km/h · mm", "kind": "row", "keys": ""},
+            {"page": "advanced", "sub": "", "section": "Every setting", "label": "Every setting", "desc": "All of them by name · search, reset one, export or import", "kind": "section", "keys": "every setting all advanced json export import reset key"},
+            {"page": "advanced", "sub": "", "section": "Every setting", "label": "Find a setting", "desc": "Its name, or what it does", "kind": "row", "keys": "every setting all advanced json export import reset key"},
+            {"page": "advanced", "sub": "", "section": "Every setting", "label": "Changed", "desc": "Only the ones you've changed", "kind": "row", "keys": "every setting all advanced json export import reset key"},
+            {"page": "advanced", "sub": "", "section": "Every setting", "label": "Export", "desc": "Copies what you've changed, as JSON", "kind": "row", "keys": "every setting all advanced json export import reset key"},
+            {"page": "advanced", "sub": "", "section": "Every setting", "label": "Import", "desc": "Reads settings back from the clipboard", "kind": "row", "keys": "every setting all advanced json export import reset key"},
+            {"page": "advanced", "sub": "", "section": "Every setting", "label": "Reset all", "desc": "Every setting back to how it came", "kind": "row", "keys": "every setting all advanced json export import reset key"},
+            {"page": "advanced", "sub": "", "section": "Every setting", "label": "Bar widgets", "desc": "Each widget's own options", "kind": "row", "keys": "every setting all advanced json export import reset key"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Quick settings", "desc": "Tiles and sliders in one popup · Super + A", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Screen recorder", "desc": "Record the screen · Super + Shift + R", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Notes", "desc": "A scratchpad, saved as you type · Super + N", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Visualizer", "desc": "What's playing, as bars (cava)", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Privacy", "desc": "Who's using the mic, camera, screen", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Net speed", "desc": "Down and up, each second", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Brightness", "desc": "Scroll for brighter or dimmer", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Screenshot", "desc": "One click; right-click for more", "kind": "row", "keys": "bar widget add drawer"},
+            {"page": "bar", "sub": "", "section": "Widgets", "label": "Colour picker", "desc": "Copies the colour you click", "kind": "row", "keys": "bar widget add drawer"},
             {"page": "about", "sub": "", "section": "This computer", "label": "This computer", "desc": "", "kind": "section", "keys": ""},
             {"page": "about", "sub": "", "section": "The desktop", "label": "The desktop", "desc": "", "kind": "section", "keys": ""},
             {"page": "about", "sub": "", "section": "The desktop", "label": "Restart the shell", "desc": "Settings are kept", "kind": "row", "keys": ""},
@@ -18080,6 +18727,8 @@ in
         readonly property var order: PowerProfiles.hasPerformanceProfile ? [PowerProfile.PowerSaver, PowerProfile.Balanced, PowerProfile.Performance] : [PowerProfile.PowerSaver, PowerProfile.Balanced]
         icon: PowerProfiles.profile === PowerProfile.PowerSaver ? "eco" : PowerProfiles.profile === PowerProfile.Performance ? "bolt" : "balance"
         iconColor: PowerProfiles.profile === PowerProfile.PowerSaver ? Theme.green : PowerProfiles.profile === PowerProfile.Performance ? Theme.orange : Theme.accent
+        // (on the bar, its option: the name beside it)
+        text: modId !== "" && Settings.opt(modId, "name") ? (PowerProfiles.profile === PowerProfile.PowerSaver ? "Saver" : PowerProfiles.profile === PowerProfile.Performance ? "Performance" : "Balanced") : ""
         tip: PowerProfile.toString(PowerProfiles.profile) + " · click for the next"
         clickHandled: true
         onClicked: {
@@ -18106,12 +18755,19 @@ in
     import Quickshell
     import Quickshell.Hyprland
 
-    // The window you're in: its title. (Nothing focused: "Desktop".)
+    // The window you're in: its title, or the app's name (`what`: "title" / "app").
+    // (Nothing focused: "Desktop".)
     PanelItem {
         property int maxWidth: 260
+        property string what: "title"
         readonly property var focused: Hyprland.activeToplevel   // (not "top": every Item has one)
+        // the app, the way the dock names it (DockData.qml)
+        readonly property string app: focused && focused.wayland ? DockData.nameFor(DockData.keyFor({
+                appId: focused.wayland.appId,
+                title: focused.title
+            })) : ""
         icon: "select_window"
-        text: focused && focused.title !== "" ? focused.title : "Desktop"
+        text: !focused ? "Desktop" : what === "app" && app !== "" ? app : focused.title !== "" ? focused.title : "Desktop"
         textMax: maxWidth
         tip: focused && focused.title.length > 30 ? focused.title : ""
     }
@@ -19023,12 +19679,25 @@ in
             }
         }
 
+        // A widget that sometimes does something else on a click (the recorder: stop
+        // recording): while `takeClicks` is true a left click is `tapped` instead, and a
+        // right click opens the popup.
+        property bool takeClicks: false
+        signal tapped
         MouseArea {
             id: mouse
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: root.open ? root.closePopup() : root.openPopup()
+            acceptedButtons: root.takeClicks ? Qt.LeftButton | Qt.RightButton : Qt.LeftButton
+            onClicked: m => {
+                if (root.takeClicks && m.button === Qt.LeftButton && !root.open)
+                    root.tapped();
+                else if (root.open)
+                    root.closePopup();
+                else
+                    root.openPopup();
+            }
         }
 
 
@@ -19037,7 +19706,8 @@ in
             id: iconButton
             Text {
                 text: root.icon
-                color: Theme.text
+                // (its Icon color option, on the bar)
+                color: Settings.tinted(root.objectName.startsWith("mod:") ? Settings.opt(root.objectName.slice(4), "tint") : "auto", Theme.text)
                 font.family: Theme.iconFont
                 font.pixelSize: Theme.iconSize
                 font.variableAxes: Theme.iconAxes
@@ -20177,14 +20847,16 @@ in
         // the time; then a running timer's time left, or else today's next event
         // (its name and time; an all-day one just by name)
         button: Pill {
-            readonly property var ev: Planner.nextEvent
+            // (its options: the next event and a running timer beside the time, or not)
+            readonly property bool extras: Settings.opt("clock", "extras")
+            readonly property var ev: extras ? Planner.nextEvent : null
             function short(t) {
                 return t.length > 18 ? t.slice(0, 17).trim() + "…" : t;
             }
-            readonly property var tm: Planner.barTimer
+            readonly property var tm: extras ? Planner.barTimer : null
             icon: tm ? "timer" : ev ? "event" : "schedule"
             iconColor: tm || ev ? Theme.accent : Theme.red
-            text: Settings.clockTime(root.now) + (tm ? "  ·  " + Planner.fmtLeft(Planner.left(tm)) + (Planner.barTimerPaused ? " paused" : "") : ev ? "  ·  " + short(ev.title) + (ev.time !== "" ? " " + Planner.fmtTime(ev.time) : "") : "")
+            text: Settings.clockTime(root.now, Settings.opt("clock", "seconds")) + (tm ? "  ·  " + Planner.fmtLeft(Planner.left(tm)) + (Planner.barTimerPaused ? " paused" : "") : ev ? "  ·  " + short(ev.title) + (ev.time !== "" ? " " + Planner.fmtTime(ev.time) : "") : "")
         }
 
         Column {
@@ -26565,10 +27237,18 @@ in
         property string icon: ""
         property color iconColor: Theme.text
         property string text: ""
+        property int textMax: 0            // px the text may take (longer: …); 0 = all of it
         // in the bar: with the Pill style the bar draws a pill round each widget itself,
         // so this one goes bare (no second background inside it)
         property bool inBar: true
         readonly property bool bare: inBar && Theme.barStyle === "pill"
+
+        // the bar widget it's the button of, and that widget's options (Edit desktop:
+        // pick it, Options): icon and text, just one, and the icon's color
+        readonly property string modId: Settings.modIdOf(root)
+        readonly property string look: modId !== "" ? Settings.opt(modId, "look") : "both"
+        readonly property bool showIcon: root.icon !== "" && (look !== "text" || root.text === "")
+        readonly property bool showText: root.text !== "" && (look !== "icon" || root.icon === "")
 
         implicitWidth: row.width
         implicitHeight: Theme.moduleHeight
@@ -26588,17 +27268,21 @@ in
             id: row
             height: parent.height
             Rectangle {
-                width: iconLabel.implicitWidth + 10
+                visible: root.showIcon
+                // (by itself: a little wider, so it's not a narrow sliver)
+                width: iconLabel.implicitWidth + (root.showText ? 10 : 14)
                 height: parent.height
                 color: root.bare ? "transparent" : Theme.pillIcon
                 topLeftRadius: root.radius
                 bottomLeftRadius: root.radius
+                topRightRadius: root.showText ? 0 : root.radius
+                bottomRightRadius: root.showText ? 0 : root.radius
 
                 Text {
                     id: iconLabel
                     anchors.centerIn: parent
                     text: root.icon
-                    color: root.iconColor
+                    color: Settings.tinted(root.modId !== "" ? Settings.opt(root.modId, "tint") : "auto", root.iconColor)
                     font.family: Theme.iconFont
                     font.pixelSize: Theme.iconSize
                     font.variableAxes: Theme.iconAxes
@@ -26606,9 +27290,13 @@ in
             }
 
             Text {
+                visible: root.showText
                 anchors.verticalCenter: parent.verticalCenter
-                leftPadding: 6
-                rightPadding: 6
+                // (by itself: the same room both sides)
+                leftPadding: root.showIcon ? 6 : 10
+                rightPadding: root.showIcon ? 6 : 10
+                width: root.textMax > 0 ? Math.min(implicitWidth, root.textMax + leftPadding + rightPadding) : implicitWidth
+                elide: Text.ElideRight
                 text: root.text
                 color: Theme.text
                 font.family: Theme.font
@@ -26908,6 +27596,16 @@ in
         property real vramTotal: 0
         property real disk: 0         // % of the last second the busiest disk spent working
         property string diskName: ""  // which disk that was
+        // the network: bytes a second, in and out, over every interface that's hardware
+        // (Wi-Fi, Ethernet), or just the one the Net speed widget's Interface option names
+        property real netDown: 0
+        property real netUp: 0
+        property var netIfaces: []    // the ones there are (hardware)
+        // the last minute or so of them (bytes/s), for the Net speed widget's graph
+        readonly property var netHistory: ({
+                down: [],
+                up: []
+            })
 
         readonly property real memPercent: memTotal > 0 ? memUsed / memTotal * 100 : 0
         readonly property real swapPercent: swapTotal > 0 ? swapUsed / swapTotal * 100 : 0
@@ -27046,6 +27744,31 @@ in
                 }
             }
 
+            // Network: bytes since last time, a second's worth
+            if (now.net) {
+                const want = String(Settings.opt("netspeed", "iface") || "").trim();
+                let down = 0, up = 0;
+                for (const name in now.net) {
+                    if (!before.net || !(name in before.net) || (want !== "" && name !== want))
+                        continue;
+                    down += Math.max(0, now.net[name][0] - before.net[name][0]);
+                    up += Math.max(0, now.net[name][1] - before.net[name][1]);
+                }
+                // (over the time between the two readings, from sysmon.sh: a line that
+                // arrives late doesn't make a burst)
+                const secs = now.t && before.t && now.t > before.t ? now.t - before.t : ms / 1000;
+                netDown = down / secs;
+                netUp = up / secs;
+                const names = Object.keys(now.net);
+                if (JSON.stringify(names) !== JSON.stringify(netIfaces))
+                    netIfaces = names;
+                for (const [k, v] of [["down", netDown], ["up", netUp]]) {
+                    netHistory[k].push(v);
+                    while (netHistory[k].length > 60)
+                        netHistory[k].shift();
+                }
+            }
+
             push("cpu", cpu);
             push("cpuTemp", cpuTemp >= 0 ? cpuTemp : null);
             push("mem", memPercent);
@@ -27102,10 +27825,12 @@ in
     #!/bin/sh
     # Prints one JSON line per second for the bar's system monitor (SysMon.qml reads it):
     #
-    #   {"cpu":[busy,total],"mem":[total,available],"swap":[total,free],"temp":54.1,"disks":{"nvme0n1":1234},"gpu":...}
+    #   {"t":12345.67,"cpu":[busy,total],"mem":[total,available],"swap":[total,free],"temp":54.1,"disks":{"nvme0n1":1234},
+    #    "net":{"enp5s0":[received,sent]},"gpu":...}
     #
-    # cpu and disks are running totals since boot (jiffies / ms spent busy); SysMon.qml
-    # turns them into percentages by comparing each line with the one before.
+    # t is when (s since boot). cpu, disks and net are running totals since boot (jiffies /
+    # ms spent busy / bytes); SysMon.qml turns them into percentages and rates by
+    # comparing each line with the one before.
     # mem and swap are in KiB. temp is °C, or null if no sensor was found.
     # gpu is one of:
     #   {"busy":37,"temp":51.0,"vram":[used,total]}   AMD: busy %, °C, VRAM in MiB
@@ -27179,7 +27904,14 @@ in
 
     # ── Once a second: read the counters, print them as one line ──
     while :; do
-        awk -v sensor="$sensor" -v gk="$gpu_kind" -v gdir="$gpu_dir" -v gidle="$gpu_idle" -v gtemp="$gpu_temp" '
+        # network interfaces that are hardware (Wi-Fi, Ethernet, a USB adapter), not
+        # loopback, bridges, VPN tunnels or containers' (looked at each time: a USB one
+        # can come and go)
+        phys=""
+        for d in /sys/class/net/*; do
+            [ -e "$d/device" ] && phys="$phys ''${d##*/}"
+        done
+        awk -v sensor="$sensor" -v gk="$gpu_kind" -v gdir="$gpu_dir" -v gidle="$gpu_idle" -v gtemp="$gpu_temp" -v phys="$phys " '
             # first line of /proc/stat: all cores together
             # cpu  user nice system idle iowait irq softirq steal
             FILENAME == "/proc/stat" && $1 == "cpu" {
@@ -27187,10 +27919,23 @@ in
                 busy = total - $5 - $6          # everything but idle and iowait
             }
             FILENAME == "/proc/meminfo" { mem[$1] = $2 }
+            # when this was read (s since boot, to the hundredth): the rates divide by it
+            FILENAME == "/proc/uptime" { up = $1 }
             # whole disks only (nvme0n1, sda...), not partitions; column 13 = ms spent doing I/O
             FILENAME == "/proc/diskstats" && $3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|mmcblk[0-9]+)$/ {
                 disks = disks sep "\"" $3 "\":" sprintf("%.0f", $13)
                 sep = ","
+            }
+            # /proc/net/dev: "  eth0: rx-bytes rx-packets ... (8 of them) tx-bytes ...";
+            # running totals, like the disks
+            FILENAME == "/proc/net/dev" && index($0, ":") {
+                l = $0
+                sub(/:/, " ", l)
+                split(l, f, " ")
+                if (index(phys, " " f[1] " ")) {
+                    net = net nsep "\"" f[1] "\":[" f[2] "," f[10] "]"
+                    nsep = ","
+                }
             }
             # reads the first line of a file as a number; -1 if that fails
             function num(f,   v) {
@@ -27212,9 +27957,9 @@ in
                 } else if (gk == "intel") {
                     gpu = sprintf("{\"idle\":%.0f}", num(gidle))
                 }
-                printf "{\"cpu\":[%.0f,%.0f],\"mem\":[%.0f,%.0f],\"swap\":[%.0f,%.0f],\"temp\":%s,\"disks\":{%s},\"gpu\":%s}\n",
-                    busy, total, mem["MemTotal:"], mem["MemAvailable:"], mem["SwapTotal:"], mem["SwapFree:"], temp, disks, gpu
-            }' /proc/stat /proc/meminfo /proc/diskstats
+                printf "{\"t\":%s,\"cpu\":[%.0f,%.0f],\"mem\":[%.0f,%.0f],\"swap\":[%.0f,%.0f],\"temp\":%s,\"disks\":{%s},\"net\":{%s},\"gpu\":%s}\n",
+                    up, busy, total, mem["MemTotal:"], mem["MemAvailable:"], mem["SwapTotal:"], mem["SwapFree:"], temp, disks, net, gpu
+            }' /proc/uptime /proc/stat /proc/meminfo /proc/diskstats /proc/net/dev
         sleep 1
     done
   '';
@@ -27225,9 +27970,10 @@ in
 
     // ── Capture ── (Shift + Print; Overlays.qml)
     // A screenshot of an area you drag, a window you click, or the screen you're on,
-    // now or after a few seconds (to open a menu first); and the colour picker. Print
-    // by itself goes straight to dragging an area. 1 – 4, or Left / Right and Enter,
-    // pick from the keyboard. (How they're taken: Overlays.qml.)
+    // now or after a few seconds (to open a menu first); recording the screen (how: the
+    // Recorder widget's options; while it records, this stops it); and the colour
+    // picker. Print by itself goes straight to dragging an area. 1 – 5, or Left / Right
+    // and Enter, pick from the keyboard. (How they're taken: Overlays.qml.)
     FocusScope {
         id: root
 
@@ -27239,6 +27985,7 @@ in
             { id: "region", icon: "crop_free", label: "Area" },
             { id: "window", icon: "select_window", label: "Window" },
             { id: "screen", icon: "desktop_windows", label: "Screen" },
+            { id: "record", icon: Recording.active ? "stop_circle" : "screen_record", label: Recording.active ? "Stop" : "Record" },
             { id: "colour", icon: "colorize", label: "Colour" }
         ]
         readonly property var delays: [0, 3, 5, 10]
@@ -27258,6 +28005,8 @@ in
         function run(m) {
             if (m.id === "colour")
                 Overlays.pickColour();
+            else if (m.id === "record")
+                Overlays.record(root.delay);
             else
                 Overlays.capture(m.id, root.delay);
         }
@@ -27322,7 +28071,7 @@ in
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 text: tile.modelData.icon
-                                color: tile.isPicked ? Theme.accent : Theme.text
+                                color: tile.modelData.id === "record" && Recording.active ? Theme.red : tile.isPicked ? Theme.accent : Theme.text
                                 font.family: Theme.iconFont
                                 font.pixelSize: 34
                                 font.variableAxes: Theme.iconAxes
@@ -28611,6 +29360,23 @@ in
                 Quickshell.execDetached(["sh", "-c", 'd="$HOME/Pictures/Screenshots"; mkdir -p "$d"; n=$(ls -1 "$d" | wc -l); ${pkgs.hyprshot}/bin/hyprshot ' + m + ' -o "$d"; [ -n "$1" ] && [ "$(ls -1 "$d" | wc -l)" -gt "$n" ] && exec ${pkgs.pipewire}/bin/pw-play "$1"', "sh", Sounds.enabled ? Sounds.path("screen-capture") : ""]);
             }
         }
+        // recording the screen (Recording.qml), once the overlay's gone; or, while it
+        // records, stop and save
+        function record(delay) {
+            close();
+            if (Recording.active) {
+                Recording.stop();
+                return;
+            }
+            recTimer.delay = delay || 0;
+            recTimer.interval = Settings.ms(220) + 180;
+            recTimer.restart();
+        }
+        Timer {
+            id: recTimer
+            property int delay: 0
+            onTriggered: Recording.start("", delay)
+        }
         // the colour under the mouse, copied as #rrggbb (hyprpicker)
         function pickColour() {
             close();
@@ -29061,6 +29827,8 @@ in
                     ["Super  Return", "A terminal"],
                     ["Super  C", "Clipboard history"],
                     ["Super  `", "Every window (the overview)"],
+                    ["Super  A", "Quick settings (if it's on the bar)"],
+                    ["Super  N", "Notes (if they're on the bar)"],
                     ["Alt  Tab", "The window before · held: every window, Tab for the next"],
                     ["Super  I", "Settings"],
                     ["Super  /", "This list"]
@@ -29095,7 +29863,8 @@ in
                 col: 0,
                 keys: [
                     ["Print", "Screenshot: drag an area"],
-                    ["Shift  Print", "Area, window, screen, colour picker"]
+                    ["Shift  Print", "Area, window, screen, record, colour picker"],
+                    ["Super  Shift  R", "Record the screen · again: stop and save"]
                 ]
             },
             {
@@ -29814,6 +30583,2653 @@ in
         }
     }
   '';
+
+  xdg.configFile."quickshell/Cava.qml".text = ''
+    pragma Singleton
+
+    import QtQuick
+    import Quickshell
+    import Quickshell.Io
+
+    // ── The sound, as bars ── (cava; for the Visualizer widget, PanelVisualizer.qml)
+    // One cava for every visualizer on every screen, running only while one of them is
+    // showing (`users`). It listens to what's playing (the default output's monitor;
+    // cava's `source = auto`) and prints a line of levels per frame; `levels` is that
+    // line, each 0..1, low notes first. A frame the same as the last (silence) isn't
+    // passed on, so nothing redraws while it's quiet.
+    Singleton {
+        id: root
+
+        property int users: 0
+        readonly property int bars: Math.max(4, Math.min(96, Number(Settings.opt("visualizer", "bars")) || 24))
+        readonly property int fps: Number(Settings.opt("visualizer", "fps")) || 60
+        // cava's own smoothing (0..100: more is calmer, less is twitchier)
+        readonly property int smooth: Math.max(0, Math.min(100, Number(Settings.opt("visualizer", "smooth"))))
+        property var levels: []
+        property string lastLine: ""
+
+        // cava's settings: the docs are its example config (github.com/karlstav/cava,
+        // example_files/config). raw ascii output: one line per frame, the bars' heights
+        // 0..1000 with ; between. virtual: the desktop doesn't count it as recording.
+        readonly property string config: "[general]\nbars = " + bars + "\nframerate = " + fps + "\nautosens = 1\n\n" + "[input]\nmethod = pipewire\nsource = auto\nvirtual = 1\n\n" + "[output]\nmethod = raw\nraw_target = /dev/stdout\ndata_format = ascii\nascii_max_range = 1000\nbar_delimiter = 59\nframe_delimiter = 10\nchannels = mono\nmono_option = average\n\n" + "[smoothing]\nnoise_reduction = " + smooth + "\n"
+
+        Process {
+            id: cava
+            running: root.users > 0 && !root.restarting
+            command: ["sh", "-c", 'f="''${XDG_RUNTIME_DIR:-/tmp}/shell-cava.conf"; printf "%s" "$1" > "$f" && exec ${pkgs.cava}/bin/cava -p "$f"', "sh", root.config]
+            stdout: SplitParser {
+                onRead: line => {
+                    if (line === root.lastLine)
+                        return;
+                    root.lastLine = line;
+                    root.levels = line.split(";").filter(s => s !== "").map(v => Math.min(1, Number(v) / 1000));
+                }
+            }
+            onRunningChanged: if (!running) {
+                root.lastLine = "";
+                root.levels = [];
+            }
+        }
+        // new settings: start it again with them
+        property bool restarting: false
+        onConfigChanged: if (cava.running) {
+            restarting = true;
+            again.restart();
+        }
+        Timer {
+            id: again
+            interval: 80
+            onTriggered: root.restarting = false
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/ModOptions.qml".text = ''
+    import QtQuick
+
+    // A bar widget's options (Settings.modOptions): what it shows, how, where. Each one
+    // a small label and its control, side by side, wrapping onto more lines as needed.
+    // Used under the picked widget in Edit desktop (BarEditor.qml) and in Settings →
+    // Bar's widget list (SetBar.qml).
+    //   choice: a row of choices · bool: a switch · number: a slider · text: a field
+    // Changes apply as you make them (a text field: once you stop typing for a moment,
+    // or press Enter).
+    Flow {
+        id: opts
+
+        property string modId: ""
+        // just these of its options ([] = all of them), and whether "Defaults" shows (the
+        // recorder's popup shows a few at a time)
+        property var keys: []
+        property bool resettable: true
+        readonly property var list: modId === "" ? [] : Settings.modOptions(modId).filter(o => keys.length === 0 || keys.includes(o.key))
+
+        spacing: 10
+
+        // what one looks like
+        component Label: Text {
+            color: Theme.text
+            opacity: 0.55
+            font.family: Theme.font
+            font.pixelSize: 11
+            font.weight: 600
+        }
+
+        Repeater {
+            model: opts.list
+
+            Row {
+                id: cell
+                required property var modelData
+                readonly property var o: modelData
+                readonly property var value: Settings.opt(opts.modId, o.key)
+                spacing: 6
+                height: cell.o.type === "set" ? Math.max(30, setFlow.height + 6) : 30
+
+                Label {
+                    id: cellLabel
+                    anchors.verticalCenter: cell.o.type === "set" ? undefined : parent.verticalCenter
+                    y: 7
+                    text: cell.o.label
+                }
+                // a few choices
+                SetChoice {
+                    visible: cell.o.type === "choice"
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: visible ? fitWidth : 0
+                    options: cell.o.type === "choice" ? cell.o.choices.map(c => ({
+                                id: c[0],
+                                label: c[1]
+                            })) : []
+                    current: cell.value
+                    onPicked: v => Settings.setOpt(opts.modId, cell.o.key, v)
+                }
+                // some of a few (a list, kept in the choices' order): a chip each, on or off,
+                // wrapping onto more lines when there are many
+                Flow {
+                    id: setFlow
+                    visible: cell.o.type === "set"
+                    y: 3
+                    width: !visible ? 0 : opts.width > 0 ? Math.min(implicitW, Math.max(120, opts.width - cellLabel.width - cell.spacing)) : implicitW
+                    spacing: 4
+                    readonly property real implicitW: {
+                        let w = -4;
+                        for (let i = 0; i < children.length; i++)
+                            if (children[i].implicitWidth)
+                                w += children[i].implicitWidth + 4;
+                        return Math.max(0, w);
+                    }
+                    Repeater {
+                        model: cell.o.type === "set" ? cell.o.choices : []
+                        Chip {
+                            required property var modelData
+                            readonly property var have: Array.isArray(cell.value) ? cell.value : []
+                            label: modelData[1]
+                            selected: have.includes(modelData[0])
+                            onClicked: {
+                                const want = selected ? have.filter(x => x !== modelData[0]) : have.concat([modelData[0]]);
+                                // (in the choices' order, so the default compares equal)
+                                Settings.setOpt(opts.modId, cell.o.key, cell.o.choices.map(c => c[0]).filter(x => want.includes(x)));
+                            }
+                        }
+                    }
+                }
+                // on / off
+                SetSwitch {
+                    visible: cell.o.type === "bool"
+                    anchors.verticalCenter: parent.verticalCenter
+                    checked: cell.o.type === "bool" && !!cell.value
+                    onToggled: on => Settings.setOpt(opts.modId, cell.o.key, on)
+                }
+                // a number
+                SetSlider {
+                    visible: cell.o.type === "number"
+                    anchors.verticalCenter: parent.verticalCenter
+                    sliderWidth: 110
+                    spacing: 6
+                    valueWidth: 36
+                    valueLeft: true
+                    from: cell.o.from ?? 0
+                    to: cell.o.to ?? 100
+                    stepSize: cell.o.step ?? 1
+                    decimals: cell.o.decimals ?? 0
+                    suffix: cell.o.suffix ?? ""
+                    // (when you let go: each step lays the bar out again)
+                    live: false
+                    value: cell.o.type === "number" ? Number(cell.value) : 0
+                    onMoved: v => Settings.setOpt(opts.modId, cell.o.key, v)
+                }
+                // some text (a format, an icon's name)
+                SetField {
+                    id: field
+                    visible: cell.o.type === "text"
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: visible ? (cell.o.width ?? 150) : 0
+                    mono: !!cell.o.mono
+                    placeholder: cell.o.hint ?? ""
+                    text: cell.o.type === "text" ? String(cell.value ?? "") : ""
+                    onEdited: t => {
+                        field.text = t;
+                        later.restart();
+                    }
+                    onAccepted: {
+                        later.stop();
+                        Settings.setOpt(opts.modId, cell.o.key, field.text);
+                    }
+                    Timer {
+                        id: later
+                        interval: 600
+                        onTriggered: Settings.setOpt(opts.modId, cell.o.key, field.text)
+                    }
+                }
+            }
+        }
+
+        // back to how it came (shared settings, like 24-hour time, stay)
+        SetButton {
+            visible: opts.resettable && Settings.optsChanged(opts.modId)
+            icon: "restart_alt"
+            text: "Defaults"
+            onClicked: Settings.resetOpts(opts.modId)
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/Notes.qml".text = ''
+    import QtQuick
+    import QtQuick.Controls.Basic
+    import Quickshell
+    import Quickshell.Io
+
+    // ── Notes ── (a bar widget) a scratchpad in a popup, saved as you type
+    // (~/.local/state/quickshell/notes.json). One page, or a few with tabs (its Pages
+    // option). In the bar: its icon, and (In the bar: The first line) the first line of
+    // the first page, as a reminder. Esc closes it; Ctrl + 1..9 goes to a page.
+    Widget {
+        id: notes
+
+        readonly property string modId: "notes"
+        function o(k) {
+            return Settings.opt(modId, k);
+        }
+        readonly property int pageCount: Math.max(1, o("pages"))
+
+        // ── saved ──
+        property var pages: [""]
+        property int page: 0
+        function text(i) {
+            return i < pages.length ? pages[i] : "";
+        }
+        function setText(i, t) {
+            const p = pages.slice();
+            while (p.length <= i)
+                p.push("");
+            p[i] = t;
+            pages = p;
+            saveSoon.restart();
+        }
+        FileView {
+            id: file
+            path: Quickshell.env("HOME") + "/.local/state/quickshell/notes.json"
+            blockLoading: true
+            printErrors: false
+            onLoaded: {
+                try {
+                    const j = JSON.parse(text());
+                    notes.pages = Array.isArray(j.pages) && j.pages.length > 0 ? j.pages.map(String) : [""];
+                    notes.page = Math.max(0, Math.min(notes.pageCount - 1, j.page || 0));
+                } catch (e) {}
+            }
+        }
+        Timer {
+            id: saveSoon
+            interval: 400
+            onTriggered: file.setText(JSON.stringify({ pages: notes.pages, page: notes.page }, null, 1))
+        }
+        onPageChanged: saveSoon.restart()
+        onOpenChanged: {
+            if (open) {
+                page = Math.min(page, pageCount - 1);
+                focusSoon.restart();
+            } else if (saveSoon.running) {
+                saveSoon.stop();
+                saveSoon.triggered();
+            }
+        }
+        Timer {
+            id: focusSoon
+            interval: 60
+            onTriggered: editor.forceActiveFocus()
+        }
+
+        // ── in the bar ──
+        readonly property string firstLine: text(0).split("\n").find(l => l.trim() !== "") ?? ""
+        button: Row {
+            spacing: 6
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: notes.o("icon").trim() || "sticky_note_2"
+                color: Settings.tinted(notes.o("tint"), Theme.yellow)
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconSize
+                font.variableAxes: Theme.iconAxes
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: notes.o("button") === "line" && notes.firstLine !== ""
+                width: Math.min(implicitWidth, notes.o("maxWidth"))
+                elide: Text.ElideRight
+                text: notes.firstLine.trim().replace(/^(#+|[-*•]|\[[ xX]\])\s*/, "")
+                color: Theme.text
+                font.family: Theme.font
+                font.pixelSize: Theme.textSize
+                font.weight: 600
+                font.letterSpacing: Theme.letterSpacing
+            }
+        }
+
+        // ── the popup ──
+        Column {
+            id: body
+            width: notes.o("width")
+            spacing: 8
+
+            Item {
+                width: parent.width
+                height: 26
+                Row {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 10
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Notes"
+                        color: Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: Theme.textSize * 1.2
+                        font.weight: 700
+                        font.letterSpacing: Theme.letterSpacing
+                    }
+                    // the pages: 1 2 3 ...
+                    Row {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: notes.pageCount > 1
+                        spacing: 4
+                        Repeater {
+                            model: notes.pageCount
+                            Chip {
+                                required property int index
+                                implicitWidth: 28
+                                label: String(index + 1)
+                                selected: index === notes.page
+                                onClicked: {
+                                    notes.page = index;
+                                    editor.forceActiveFocus();
+                                }
+                            }
+                        }
+                    }
+                }
+                Row {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    IconButton {
+                        icon: "content_copy"
+                        tip: "Copy it all"
+                        tipBelow: true
+                        onClicked: Quickshell.execDetached(["sh", "-c", 'printf "%s" "$1" | exec ${pkgs.wl-clipboard}/bin/wl-copy', "sh", editor.text])
+                    }
+                    // twice to clear (the first click asks): Ctrl + Z brings it back
+                    IconButton {
+                        id: clearBtn
+                        property bool asking: false
+                        icon: asking ? "delete_forever" : "delete_sweep"
+                        iconColor: asking ? Theme.red : Theme.text
+                        tip: asking ? "Click again to clear this page" : "Clear this page"
+                        tipBelow: true
+                        onClicked: {
+                            if (!asking) {
+                                asking = true;
+                                unask.restart();
+                                return;
+                            }
+                            asking = false;
+                            editor.selectAll();
+                            editor.remove(0, editor.length);
+                            editor.forceActiveFocus();
+                        }
+                        Timer {
+                            id: unask
+                            interval: 2500
+                            onTriggered: clearBtn.asking = false
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                width: parent.width
+                height: notes.o("height")
+                radius: Theme.radius + 2
+                color: Qt.rgba(Theme.bg.r, Theme.bg.g, Theme.bg.b, 0.35)
+                border.width: 1
+                border.color: editor.activeFocus ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.6) : Theme.pill
+
+                Flickable {
+                    id: flick
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    contentWidth: width
+                    contentHeight: editor.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    function follow(r) {
+                        if (r.y < contentY)
+                            contentY = r.y;
+                        else if (r.y + r.height > contentY + height)
+                            contentY = r.y + r.height - height;
+                    }
+                    TextEdit {
+                        id: editor
+                        width: flick.width
+                        wrapMode: TextEdit.Wrap
+                        selectByMouse: true
+                        persistentSelection: true
+                        textFormat: TextEdit.PlainText
+                        color: Theme.text
+                        selectionColor: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                        selectedTextColor: Theme.text
+                        font.family: notes.o("mono") ? Theme.mono : Theme.font
+                        font.pixelSize: Theme.textSize
+                        // (another page, or the file changed: show it; not while typing it)
+                        readonly property string saved: notes.text(notes.page)
+                        onSavedChanged: if (text !== saved)
+                            text = saved
+                        Component.onCompleted: text = saved
+                        onTextChanged: if (text !== notes.text(notes.page))
+                            notes.setText(notes.page, text)
+                        onCursorRectangleChanged: flick.follow(cursorRectangle)
+                        Keys.onEscapePressed: notes.closePopup()
+                        // Ctrl + 1..9: that page
+                        Keys.onPressed: e => {
+                            if ((e.modifiers & Qt.ControlModifier) && e.key >= Qt.Key_1 && e.key <= Qt.Key_9 && e.key - Qt.Key_1 < notes.pageCount) {
+                                notes.page = e.key - Qt.Key_1;
+                                e.accepted = true;
+                            }
+                        }
+                        Text {
+                            visible: editor.text === ""
+                            text: "Write something…"
+                            color: Theme.text
+                            opacity: 0.35
+                            font: editor.font
+                        }
+                    }
+                    ScrollBar.vertical: ThinScrollBar {}
+                }
+            }
+            Text {
+                text: editor.text === "" ? "Saved as you type" : editor.text.length + " characters · " + editor.lineCount + (editor.lineCount === 1 ? " line" : " lines") + " · saved as you type"
+                color: Theme.text
+                opacity: 0.4
+                font.family: Theme.font
+                font.pixelSize: Theme.textSize * 0.78
+            }
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/PanelBrightness.qml".text = ''
+    import QtQuick
+
+    // Brightness: the screen's (Display.qml: a laptop's backlight, or the shell's own
+    // dimming). Scroll: brighter / dimmer; click: Settings → Display.
+    PanelItem {
+        id: bright
+        icon: Display.brightness < 34 ? "brightness_low" : Display.brightness < 67 ? "brightness_medium" : "brightness_high"
+        iconColor: Theme.yellow
+        text: Display.brightness + "%"
+        tip: "Brightness" + (Display.mode === "backlight" ? "" : " (software)") + " · scroll to change"
+        clickHandled: true
+        onClicked: Settings.show("display")
+        onScrolled: steps => {
+            Display.brightness = Math.max(Display.mode === "backlight" ? 1 : 10, Math.min(100, Display.brightness + steps * 5));
+            Display.pushBrightness();
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/PanelNetSpeed.qml".text = ''
+    import QtQuick
+    import Quickshell
+
+    // ── Net speed ── down and up, a second at a time (SysMon.qml reads the counters).
+    // Every interface that's hardware (Wi-Fi, Ethernet) together, or the one its
+    // Interface option names. Options: which way, bytes or bits, side by side or
+    // stacked, a small graph of the last minute. Click: Settings → Network.
+    Item {
+        id: net
+
+        property int slot: -1              // its place in a panel's list (Edit desktop)
+        function o(k) {
+            return Settings.opt("netspeed", k);
+        }
+
+        // from the group it's in (PanelItem.qml)
+        readonly property bool vertical: !!parent && parent.vertical === true
+        readonly property int size: !!parent && parent.size ? parent.size : 32
+        readonly property int inner: Math.max(16, size - 10)
+        readonly property int iconPx: !!parent && parent.iconPx ? parent.iconPx : Math.round(size * 0.45)
+        readonly property int textPx: !!parent && parent.textPx ? parent.textPx : vertical ? Math.round(size * 0.26) : Math.round(size * 0.34)
+
+        readonly property string which: o("show")          // both · down · up
+        readonly property bool bits: o("units") === "bits"
+        readonly property bool stacked: vertical || o("layout") === "stack"
+        readonly property bool graph: o("graph") && !vertical
+
+        // (on a side panel, short: 925k, 1.2M)
+        function fmt(bytes, short) {
+            let v = bits ? bytes * 8 : bytes;
+            const units = short ? (bits ? ["b", "k", "M", "G"] : ["B", "K", "M", "G"]) : bits ? ["b/s", "kb/s", "Mb/s", "Gb/s"] : ["B/s", "kB/s", "MB/s", "GB/s"];
+            let i = 0;
+            while (v >= 1000 && i < units.length - 1) {
+                v /= 1000;
+                i++;
+            }
+            if (short)
+                return (i === 0 || v >= 10 ? Math.round(v) : v.toFixed(1)) + units[i];
+            return (i === 0 || v >= 100 ? Math.round(v) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + " " + units[i];
+        }
+
+        implicitWidth: vertical ? inner : content.implicitWidth + 16
+        implicitHeight: vertical ? content.implicitHeight + 10 : inner
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Math.min(Theme.radius, height / 2)
+            color: Theme.pill
+            opacity: mouse.containsMouse ? 1 : 0
+            Behavior on opacity {
+                NumberAnimation {
+                    duration: 120
+                }
+            }
+        }
+        // (wide enough for the widest it gets: it doesn't shuffle the bar as it changes)
+        TextMetrics {
+            id: widest
+            font.family: Theme.font
+            font.pixelSize: net.stacked ? Math.round(net.textPx * 0.82) : net.textPx
+            font.weight: 600
+            text: net.bits ? "888 Mb/s" : "888 kB/s"
+        }
+        Row {
+            id: content
+            anchors.centerIn: parent
+            spacing: 6
+
+            Grid {
+                anchors.verticalCenter: parent.verticalCenter
+                columns: net.stacked ? 1 : 2
+                columnSpacing: 8
+                rowSpacing: -2
+                Repeater {
+                    model: net.which === "both" ? ["down", "up"] : [net.which]
+                    Row {
+                        required property string modelData
+                        spacing: 2
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData === "down" ? "arrow_downward" : "arrow_upward"
+                            color: Settings.tinted(Settings.opt("netspeed", "tint"), modelData === "down" ? Theme.accent : Theme.green)
+                            font.family: Theme.iconFont
+                            font.pixelSize: Math.round((net.stacked ? net.textPx : net.iconPx) * 0.85)
+                            font.variableAxes: Theme.iconAxes
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: net.vertical ? implicitWidth : Math.max(implicitWidth, widest.advanceWidth)
+                            horizontalAlignment: Text.AlignRight
+                            text: net.fmt(modelData === "down" ? SysMon.netDown : SysMon.netUp, net.vertical)
+                            color: Theme.text
+                            font.family: Theme.font
+                            font.pixelSize: net.stacked ? Math.round(net.textPx * 0.82) : net.textPx
+                            font.weight: 600
+                            font.features: { "tnum": 1 }
+                            font.letterSpacing: Theme.letterSpacing
+                        }
+                    }
+                }
+            }
+            // the last minute, small: down filled, up as a line
+            Canvas {
+                id: spark
+                visible: net.graph
+                anchors.verticalCenter: parent.verticalCenter
+                width: visible ? 40 : 0
+                height: net.inner - 8
+                onPaint: {
+                    const ctx = getContext("2d");
+                    ctx.reset();
+                    const d = SysMon.netHistory.down, u = SysMon.netHistory.up;
+                    const top = Math.max(1024, ...d, ...u);
+                    const n = Math.max(2, d.length);
+                    const px = i => i / (n - 1) * width;
+                    const py = v => height - 1 - v / top * (height - 2);
+                    const c = Theme.accent, g = Theme.green;
+                    if (net.which !== "up" && d.length > 1) {
+                        ctx.beginPath();
+                        ctx.moveTo(0, height);
+                        d.forEach((v, i) => ctx.lineTo(px(i + n - d.length), py(v)));
+                        ctx.lineTo(width, height);
+                        ctx.closePath();
+                        ctx.fillStyle = Qt.rgba(c.r, c.g, c.b, 0.35);
+                        ctx.fill();
+                    }
+                    if (net.which !== "down" && u.length > 1) {
+                        ctx.beginPath();
+                        u.forEach((v, i) => i === 0 ? ctx.moveTo(px(i + n - u.length), py(v)) : ctx.lineTo(px(i + n - u.length), py(v)));
+                        ctx.strokeStyle = Qt.rgba(g.r, g.g, g.b, 0.9);
+                        ctx.lineWidth = 1.2;
+                        ctx.stroke();
+                    }
+                }
+                Connections {
+                    target: SysMon
+                    enabled: spark.visible && net.enabled
+                    function onSampled() {
+                        spark.requestPaint();
+                    }
+                }
+            }
+        }
+        MouseArea {
+            id: mouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: Settings.show("network")
+        }
+        HoverTip {
+            show: mouse.containsMouse
+            title: "Down " + net.fmt(SysMon.netDown) + " · up " + net.fmt(SysMon.netUp)
+            detail: (String(net.o("iface")).trim() || SysMon.netIfaces.join(", ") || "No network hardware") + " · click: Network settings"
+            below: net.Window.window ? net.mapToItem(null, 0, 0).y < net.Window.window.height / 2 : false
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/PanelPrivacy.qml".text = ''
+    import QtQuick
+    import Quickshell
+    import Quickshell.Hyprland
+    import Quickshell.Services.Pipewire
+
+    // ── Privacy ── what's using the microphone, the camera, or the screen, while it is.
+    // Nothing in use: not there (Edit desktop: a faint icon, to grab). The mouse on it
+    // says who. How it knows:
+    //   microphone: apps recording sound (a Pipewire input stream), not ones that only
+    //     listen to what's playing (a visualizer, a level meter: they capture the output)
+    //   camera: an app linked to a camera's Pipewire node. (An app that opens
+    //     /dev/video* itself, not through Pipewire, isn't seen.)
+    //   screen: Hyprland's screencast events (screen sharing, through the portal), and
+    //     this shell's own recorder
+    Item {
+        id: priv
+
+        property int slot: -1              // its place in a panel's list (Edit desktop)
+        function o(k) {
+            return Settings.opt("privacy", k);
+        }
+        readonly property var what: o("what") || []
+
+        // from the group it's in (PanelItem.qml)
+        readonly property bool vertical: !!parent && parent.vertical === true
+        readonly property int size: !!parent && parent.size ? parent.size : 32
+        readonly property int inner: Math.max(16, size - 10)
+        readonly property int iconPx: !!parent && parent.iconPx ? parent.iconPx : Math.round(size * 0.45)
+
+        // ── who's using what ──
+        PwObjectTracker {
+            objects: Pipewire.nodes.values.filter(n => n.isStream || n.type === PwNodeType.VideoSource)
+        }
+        function props(n) {
+            return n && n.properties ? n.properties : {};
+        }
+        function listensToOutput(n) {
+            const p = props(n);
+            return p["stream.capture.sink"] === "true" || p["stream.monitor"] === "true" || p["node.virtual"] === "true" || p["media.category"] === "Monitor";
+        }
+        function appName(n) {
+            const p = props(n);
+            return p["application.name"] || n.description || n.nickname || n.name || "An app";
+        }
+        function isCamera(n) {
+            const p = props(n);
+            return p["media.role"] === "Camera" || p["device.api"] === "v4l2" || p["device.api"] === "libcamera";
+        }
+        readonly property var micApps: Pipewire.nodes.values.filter(n => n.type === PwNodeType.AudioInStream && !listensToOutput(n)).map(n => appName(n))
+        readonly property var cameras: Pipewire.nodes.values.filter(n => n.type === PwNodeType.VideoSource && isCamera(n))
+        readonly property var cameraApps: Pipewire.linkGroups.values.filter(g => g.source && cameras.includes(g.source) && g.target).map(g => appName(g.target))
+
+        // screen sharing: Hyprland says "screencastv2>>1,<type>,<what>" when one starts
+        // and the same with 0 when it stops (what: the monitor, or the window's title)
+        property var shares: ({})
+        Connections {
+            target: Hyprland
+            function onRawEvent(event) {
+                if (event.name !== "screencastv2")
+                    return;
+                const d = String(event.data);
+                const on = d.startsWith("1");
+                const key = d.split(",").slice(2).join(",") || "the screen";
+                const s = Object.assign({}, priv.shares);
+                s[key] = Math.max(0, (s[key] || 0) + (on ? 1 : -1));
+                if (s[key] === 0)
+                    delete s[key];
+                priv.shares = s;
+            }
+        }
+        readonly property var screenUses: Object.keys(shares).concat(Recording.recording ? ["Recording"] : [])
+
+        readonly property var uses: [
+            { id: "mic", icon: "mic", color: Theme.orange, label: "Microphone", who: [...new Set(micApps)] },
+            { id: "camera", icon: "videocam", color: Theme.green, label: "Camera", who: [...new Set(cameraApps)] },
+            { id: "screen", icon: "screen_share", color: Theme.red, label: "Screen", who: screenUses }
+        ].filter(u => what.includes(u.id) && u.who.length > 0)
+        readonly property bool inUse: uses.length > 0
+        readonly property bool shown: inUse || Panels.editMode
+
+        visible: shown
+        implicitWidth: vertical ? inner : Math.max(inner, row.implicitWidth + 14)
+        implicitHeight: vertical ? Math.max(inner, row.implicitHeight + 10) : inner
+
+        // on: a faint tint behind it, the color of the first thing in use
+        Rectangle {
+            anchors.fill: parent
+            radius: Math.min(Theme.radius, height / 2)
+            visible: priv.inUse && priv.o("style") !== "dots"
+            color: priv.inUse ? Qt.rgba(priv.uses[0].color.r, priv.uses[0].color.g, priv.uses[0].color.b, 0.16) : "transparent"
+        }
+        Grid {
+            id: row
+            anchors.centerIn: parent
+            columns: priv.vertical ? 1 : 8
+            spacing: priv.o("style") === "dots" ? 4 : 3
+            // Edit desktop, nothing in use: something to grab
+            Text {
+                visible: !priv.inUse
+                text: "privacy_tip"
+                color: Theme.text
+                opacity: 0.35
+                font.family: Theme.iconFont
+                font.pixelSize: priv.iconPx
+                font.variableAxes: Theme.iconAxes
+            }
+            Repeater {
+                model: priv.uses
+                Item {
+                    required property var modelData
+                    width: priv.o("style") === "dots" ? 8 : priv.iconPx
+                    height: priv.o("style") === "dots" ? 8 : priv.iconPx
+                    Rectangle {
+                        visible: priv.o("style") === "dots"
+                        anchors.fill: parent
+                        radius: width / 2
+                        color: modelData.color
+                    }
+                    Text {
+                        visible: priv.o("style") !== "dots"
+                        anchors.centerIn: parent
+                        text: modelData.icon
+                        color: modelData.color
+                        font.family: Theme.iconFont
+                        font.pixelSize: priv.iconPx
+                        font.variableAxes: Object.assign({}, Theme.iconAxes, { FILL: 1 })
+                    }
+                }
+            }
+        }
+        MouseArea {
+            id: mouse
+            anchors.fill: parent
+            hoverEnabled: true
+        }
+        HoverTip {
+            show: mouse.containsMouse
+            title: priv.inUse ? priv.uses.map(u => u.label + ": " + u.who.join(", ")).join("  ·  ") : "Privacy: shows when an app uses the microphone, camera or screen"
+            cut: true
+            below: priv.Window.window ? priv.mapToItem(null, 0, 0).y < priv.Window.window.height / 2 : false
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/PanelRecorder.qml".text = ''
+    import QtQuick
+    import Quickshell
+
+    // Record the screen (Recording.qml; how: the Recorder bar widget's options). Click:
+    // start, or stop and save; while recording, the time.
+    PanelItem {
+        icon: Recording.recording ? (Recording.paused ? "pause" : "stop_circle") : Recording.state === "counting" ? "timer" : "screen_record"
+        iconColor: Recording.active ? Theme.red : Theme.accent
+        active: Recording.active
+        text: Recording.recording ? Recording.clock(Recording.elapsed) : Recording.state === "counting" ? String(Recording.countdown) : ""
+        tip: Recording.recording ? "Recording · click to stop and save" : "Record the screen"
+        clickHandled: true
+        onClicked: m => {
+            if (m.button === Qt.RightButton && Recording.recording)
+                Recording.togglePause();
+            else if (m.button === Qt.LeftButton)
+                Recording.toggle(QsWindow.window && QsWindow.window.screen ? QsWindow.window.screen.name : "");
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/PanelVisualizer.qml".text = ''
+    import QtQuick
+    import QtQuick.Shapes
+    import Quickshell
+    import Quickshell.Services.Mpris
+
+    // ── Visualizer ── the sound as bars (or a wave), from cava (Cava.qml).
+    // On the bar (its options: Edit desktop, pick it, Options) and on panels. Click:
+    // play / pause; scroll: next / previous. cava only runs while one shows, and (Runs:
+    // While playing) while a player is playing.
+    Item {
+        id: vis
+
+        property int slot: -1              // its place in a panel's list (Edit desktop)
+        function o(k) {
+            return Settings.opt("visualizer", k);
+        }
+
+        // from the group it's in (PanelItem.qml)
+        readonly property bool vertical: !!parent && parent.vertical === true
+        readonly property int size: !!parent && parent.size ? parent.size : Theme.moduleHeight + 10
+        readonly property int inner: Math.max(16, size - 10)
+
+        readonly property var player: Mpris.players.values.find(p => p.isPlaying) ?? null
+        readonly property var anyPlayer: player ?? Mpris.players.values[0] ?? null
+        readonly property bool playing: !!player
+        // shown: nothing playing and Idle: Hide → gone (still there to grab in Edit desktop)
+        readonly property bool shown: o("idle") !== "hide" || playing || Panels.editMode
+        visible: shown
+
+        // ── listening (only while it shows: not in the bar's pool of unused widgets, which
+        // is disabled) ──
+        readonly property bool listening: enabled && shown && (o("runs") === "always" || playing)
+        property bool counted: false
+        function sync() {
+            if (listening !== counted) {
+                Cava.users += listening ? 1 : -1;
+                counted = listening;
+            }
+        }
+        onListeningChanged: sync()
+        Component.onCompleted: sync()
+        Component.onDestruction: if (counted)
+            Cava.users--
+
+        readonly property int n: Cava.bars
+        readonly property var levels: listening ? Cava.levels : []
+        readonly property int barW: o("barWidth")
+        readonly property int gap: o("gap")
+        readonly property string style: o("style")
+        readonly property bool mirror: o("mirror")
+        readonly property string paint: o("color")
+        readonly property bool rounded: o("rounded")
+        // the drawing's size, lying down (stood up on a side panel)
+        readonly property int drawW: n * barW + (n - 1) * gap
+        readonly property int drawH: Math.round(inner * o("height") / 100)
+
+        implicitWidth: vertical ? inner : drawW + 8
+        implicitHeight: vertical ? drawW + 8 : inner
+
+        function colorAt(i) {
+            if (paint === "text")
+                return Theme.text;
+            if (paint === "rainbow")
+                return Qt.hsla((Math.max(0, Theme.accent.hslHue) + i / Math.max(1, n)) % 1, 0.7, 0.62, 1);
+            return Theme.accent;
+        }
+        function level(i) {
+            return i < levels.length ? levels[i] : 0;
+        }
+
+        Item {
+            id: drawing
+            anchors.centerIn: parent
+            width: vis.drawW
+            height: vis.drawH
+            // (on a side panel, standing up: growing out from the screen's edge)
+            rotation: vis.vertical ? 90 : 0
+
+            // bars
+            Repeater {
+                model: vis.style === "bars" ? vis.n : 0
+
+                Rectangle {
+                    required property int index
+                    readonly property real h: Math.max(vis.rounded ? vis.barW : 2, vis.level(index) * drawing.height)
+                    x: index * (vis.barW + vis.gap)
+                    y: vis.mirror ? (drawing.height - h) / 2 : drawing.height - h
+                    width: vis.barW
+                    height: h
+                    radius: vis.rounded ? vis.barW / 2 : Math.min(1, vis.barW / 2)
+                    color: vis.colorAt(index)
+                    opacity: vis.paint === "fade" ? 0.45 + 0.55 * vis.level(index) : 1
+                }
+            }
+            // a wave: a smooth line through the bars' tops, filled under
+            Shape {
+                visible: vis.style === "wave"
+                anchors.fill: parent
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    strokeWidth: Math.max(1.5, vis.barW / 2)
+                    strokeColor: vis.paint === "text" ? Theme.text : Theme.accent
+                    fillColor: Qt.rgba(strokeColor.r, strokeColor.g, strokeColor.b, vis.paint === "fade" ? 0.18 : 0.3)
+                    joinStyle: ShapePath.RoundJoin
+                    capStyle: ShapePath.RoundCap
+                    PathSvg {
+                        path: {
+                            if (vis.style !== "wave")
+                                return "M 0 0";
+                            const w = drawing.width, h = drawing.height, n = vis.n;
+                            const pts = [];
+                            for (let i = 0; i < n; i++) {
+                                const v = vis.level(i) * (vis.mirror ? h / 2 : h);
+                                pts.push([n > 1 ? i * w / (n - 1) : 0, vis.mirror ? h / 2 - v : h - v]);
+                            }
+                            // through every point, smoothly (Catmull-Rom as cubic Béziers)
+                            let d = "M " + pts[0][0] + " " + pts[0][1];
+                            for (let i = 0; i < n - 1; i++) {
+                                const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(n - 1, i + 2)];
+                                d += " C " + (p1[0] + (p2[0] - p0[0]) / 6) + " " + (p1[1] + (p2[1] - p0[1]) / 6) + " " + (p2[0] - (p3[0] - p1[0]) / 6) + " " + (p2[1] - (p3[1] - p1[1]) / 6) + " " + p2[0] + " " + p2[1];
+                            }
+                            if (vis.mirror) {
+                                // and back along the mirror image
+                                for (let i = n - 1; i > 0; i--) {
+                                    const q = k => [pts[k][0], h - pts[k][1]];
+                                    const p0 = q(Math.min(n - 1, i + 1)), p1 = q(i), p2 = q(i - 1), p3 = q(Math.max(0, i - 2));
+                                    if (i === n - 1)
+                                        d += " L " + p1[0] + " " + p1[1];
+                                    d += " C " + (p1[0] + (p2[0] - p0[0]) / 6) + " " + (p1[1] + (p2[1] - p0[1]) / 6) + " " + (p2[0] - (p3[0] - p1[0]) / 6) + " " + (p2[1] - (p3[1] - p1[1]) / 6) + " " + p2[0] + " " + p2[1];
+                                }
+                                return d + " Z";
+                            }
+                            return d + " L " + w + " " + h + " L 0 " + h + " Z";
+                        }
+                    }
+                }
+            }
+        }
+
+        MouseArea {
+            id: mouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: vis.anyPlayer ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: if (vis.anyPlayer && vis.anyPlayer.canTogglePlaying)
+                vis.anyPlayer.togglePlaying()
+            onWheel: w => {
+                if (!vis.anyPlayer)
+                    return;
+                if (w.angleDelta.y < 0 && vis.anyPlayer.canGoNext)
+                    vis.anyPlayer.next();
+                else if (w.angleDelta.y > 0 && vis.anyPlayer.canGoPrevious)
+                    vis.anyPlayer.previous();
+            }
+        }
+        HoverTip {
+            show: mouse.containsMouse
+            title: vis.anyPlayer ? ((vis.anyPlayer.trackTitle || vis.anyPlayer.identity) + (vis.anyPlayer.trackArtist ? " · " + vis.anyPlayer.trackArtist : "")) : "Nothing playing"
+            detail: vis.anyPlayer ? "Click: " + (vis.playing ? "pause" : "play") + " · scroll: next / previous" : ""
+            below: vis.Window.window ? vis.mapToItem(null, 0, 0).y < vis.Window.window.height / 2 : false
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/QuickSettings.qml".text = ''
+    import QtQuick
+    import Quickshell
+    import Quickshell.Bluetooth
+    import Quickshell.Networking
+    import Quickshell.Services.Pipewire
+    import Quickshell.Services.UPower
+
+    // ── Quick settings ── (a bar widget)
+    // Switches in tiles, and sliders, in one popup: Wi-Fi, Bluetooth, Do not disturb,
+    // Night light, Keep awake, the microphone, the power profile, recording the screen,
+    // a screenshot, the colour picker, the clipboard. Click a tile to switch it; right-
+    // click it for its page in Settings. Which tiles and sliders, how many across and
+    // how much they say: its options (Edit desktop: pick it, Options).
+    // In the bar: its icon, or (Shows: Status) a few small icons for what's on, like a
+    // phone's status bar: the network, Bluetooth, volume, and Do not disturb, Night
+    // light, Keep awake, a muted mic, a recording, while they're on.
+    Widget {
+        id: qs
+
+        readonly property string modId: "quick"
+        function o(k) {
+            return Settings.opt(modId, k);
+        }
+        readonly property var tiles: (o("tiles") || []).filter(t => qs.has(t))
+        readonly property var sliders: o("sliders") || []
+        readonly property int columns: Math.max(1, o("columns"))
+        readonly property string shows: o("tileText")       // full · name · icon
+
+        // ── the state of things ──
+        readonly property var wifiDev: Networking.devices.values.find(d => d.type === DeviceType.Wifi) ?? null
+        readonly property var wifiNet: wifiDev ? (wifiDev.networks.values.find(n => n.connected) ?? null) : null
+        readonly property bool wired: Networking.devices.values.some(d => d.type === DeviceType.Wired && d.connected)
+        readonly property var adapter: Bluetooth.defaultAdapter
+        readonly property var btConnected: Bluetooth.devices.values.filter(d => d.connected)
+        readonly property var sink: Pipewire.defaultAudioSink
+        readonly property var source: Pipewire.defaultAudioSource
+        PwObjectTracker {
+            objects: [qs.sink, qs.source].filter(n => !!n)
+        }
+        readonly property bool micMuted: !!source && !!source.audio && source.audio.muted
+        readonly property int volume: sink && sink.audio ? Math.round(sink.audio.volume * 100) : 0
+        readonly property bool muted: !!sink && !!sink.audio && sink.audio.muted
+
+        // a tile there's nothing to switch for (no Wi-Fi card, no Bluetooth) isn't shown
+        function has(id) {
+            if (id === "wifi")
+                return !!wifiDev;
+            if (id === "bluetooth")
+                return !!adapter;
+            if (id === "mic")
+                return !!source;
+            return true;
+        }
+        function profileName(p) {
+            return p === PowerProfile.PowerSaver ? "Saver" : p === PowerProfile.Performance ? "Performance" : "Balanced";
+        }
+        // what a tile shows: { icon, label, sub, on, tint }
+        function info(id) {
+            switch (id) {
+            case "wifi":
+                return { icon: Networking.wifiEnabled ? "wifi" : "wifi_off", label: "Wi-Fi", on: Networking.wifiEnabled, sub: !Networking.wifiEnabled ? "Off" : wifiNet ? wifiNet.name : "Not connected" };
+            case "bluetooth":
+                return { icon: !adapter || !adapter.enabled ? "bluetooth_disabled" : btConnected.length > 0 ? "bluetooth_connected" : "bluetooth", label: "Bluetooth", on: !!adapter && adapter.enabled, sub: !adapter || !adapter.enabled ? "Off" : btConnected.length === 1 ? (btConnected[0].name || btConnected[0].deviceName) : btConnected.length > 1 ? btConnected.length + " connected" : "On" };
+            case "dnd":
+                return { icon: Settings.v.dnd ? "notifications_off" : "notifications", label: "Do not disturb", on: Settings.v.dnd, sub: Settings.v.dnd ? "On" : "Off" };
+            case "night":
+                return { icon: "nightlight", label: "Night light", on: Display.nightOn, sub: Display.nightOn ? Display.kelvin + " K" : "Off", tint: Theme.orange };
+            case "awake":
+                return { icon: "coffee", label: "Keep awake", on: Ui.keepAwake, sub: Ui.keepAwake ? "On" : "Off" };
+            case "mic":
+                return { icon: micMuted ? "mic_off" : "mic", label: "Microphone", on: !micMuted, sub: micMuted ? "Muted" : "On", tint: micMuted ? Theme.red : Theme.accent };
+            case "profile":
+                return { icon: PowerProfiles.profile === PowerProfile.PowerSaver ? "eco" : PowerProfiles.profile === PowerProfile.Performance ? "bolt" : "balance", label: "Power", on: PowerProfiles.profile !== PowerProfile.Balanced, sub: profileName(PowerProfiles.profile), tint: PowerProfiles.profile === PowerProfile.PowerSaver ? Theme.green : Theme.orange };
+            case "record":
+                return { icon: Recording.recording ? "stop_circle" : "screen_record", label: "Record", on: Recording.active, sub: Recording.recording ? Recording.clock(Recording.elapsed) : Recording.state === "counting" ? "In " + Recording.countdown : { screen: "The screen", area: "An area", portal: "A window" }[Settings.opt("recorder", "source")], tint: Theme.red };
+            case "shot":
+                return { icon: "screenshot_region", label: "Screenshot", on: false, sub: "Drag an area" };
+            case "picker":
+                return { icon: "colorize", label: "Colour", on: false, sub: "Pick from the screen" };
+            case "clipboard":
+                return { icon: "content_paste", label: "Clipboard", on: false, sub: "What you copied" };
+            }
+            return { icon: "help", label: id, on: false, sub: "" };
+        }
+        // its page in Settings (right-click)
+        readonly property var pages: ({ wifi: "network", bluetooth: "bluetooth", dnd: "notifications", night: "display", mic: "sound", profile: "power", awake: "", shot: "overlays", picker: "overlays", clipboard: "overlays", record: "" })
+
+        function act(id) {
+            switch (id) {
+            case "wifi":
+                Networking.wifiEnabled = !Networking.wifiEnabled;
+                break;
+            case "bluetooth":
+                if (adapter)
+                    adapter.enabled = !adapter.enabled;
+                break;
+            case "dnd":
+                Settings.v.dnd = !Settings.v.dnd;
+                break;
+            case "night":
+                Display.nightOn = !Display.nightOn;
+                Display.pushNight();
+                break;
+            case "awake":
+                Ui.keepAwake = !Ui.keepAwake;
+                break;
+            case "mic":
+                if (source && source.audio)
+                    source.audio.muted = !source.audio.muted;
+                break;
+            case "profile":
+                {
+                    const order = [PowerProfile.PowerSaver, PowerProfile.Balanced].concat(PowerProfiles.hasPerformanceProfile ? [PowerProfile.Performance] : []);
+                    PowerProfiles.profile = order[(order.indexOf(PowerProfiles.profile) + 1) % order.length];
+                    break;
+                }
+            // these go once the popup has: not in the picture, not under the overlay
+            case "record":
+                if (Recording.active) {
+                    Recording.stop();
+                    break;
+                }
+            // fall through
+            case "shot":
+            case "picker":
+            case "clipboard":
+                later.what = id;
+                qs.closePopup();
+                later.restart();
+                break;
+            }
+        }
+        Timer {
+            id: later
+            property string what: ""
+            interval: qs.closeDuration + 120
+            onTriggered: {
+                if (what === "record")
+                    Recording.start(qs.QsWindow.window && qs.QsWindow.window.screen ? qs.QsWindow.window.screen.name : "");
+                else if (what === "shot")
+                    Overlays.capture("region", 0);
+                else if (what === "picker")
+                    Overlays.pickColour();
+                else if (what === "clipboard")
+                    Overlays.toggle("clipboard");
+            }
+        }
+
+        // ── in the bar ──
+        button: o("button") === "status" ? status : plain
+        Component {
+            id: plain
+            Text {
+                text: qs.o("icon").trim() || "tune"
+                color: Settings.tinted(qs.o("tint"), Theme.text)
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconSize
+                font.variableAxes: Theme.iconAxes
+            }
+        }
+        Component {
+            id: status
+            Row {
+                spacing: 5
+                Repeater {
+                    model: {
+                        const l = [];
+                        if (Recording.active)
+                            l.push({ i: "fiber_manual_record", c: Theme.red });
+                        if (Settings.v.dnd)
+                            l.push({ i: "notifications_off" });
+                        if (Display.nightOn)
+                            l.push({ i: "nightlight", c: Theme.orange });
+                        if (Ui.keepAwake)
+                            l.push({ i: "coffee" });
+                        if (qs.micMuted)
+                            l.push({ i: "mic_off", c: Theme.red });
+                        if (qs.adapter && qs.adapter.enabled)
+                            l.push({ i: qs.btConnected.length > 0 ? "bluetooth_connected" : "bluetooth" });
+                        l.push({ i: qs.wifiNet ? ["signal_wifi_0_bar", "network_wifi_1_bar", "network_wifi_2_bar", "network_wifi_3_bar", "signal_wifi_4_bar"][Math.max(0, Math.min(4, Math.round((qs.wifiNet.signalStrength ?? 1) * 4)))] : qs.wired ? "lan" : "signal_wifi_off" });
+                        l.push({ i: qs.muted || qs.volume === 0 ? "volume_off" : qs.volume < 35 ? "volume_mute" : qs.volume < 70 ? "volume_down" : "volume_up" });
+                        return l;
+                    }
+                    Text {
+                        required property var modelData
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: modelData.i
+                        color: modelData.c ?? Settings.tinted(qs.o("tint"), Theme.text)
+                        font.family: Theme.iconFont
+                        font.pixelSize: Theme.iconSize - 1
+                        font.variableAxes: Theme.iconAxes
+                    }
+                }
+            }
+        }
+        // the volume, by scrolling over it
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: e => {
+                if (!qs.sink || !qs.sink.audio)
+                    return;
+                qs.sink.audio.muted = false;
+                qs.sink.audio.volume = Math.max(0, Math.min(100, qs.volume + (e.angleDelta.y > 0 ? 5 : -5))) / 100;
+            }
+        }
+
+        // ── the popup ──
+        readonly property int tileW: shows === "icon" ? 54 : 136
+        readonly property int tileH: shows === "icon" ? 54 : shows === "name" ? 42 : 56
+        readonly property int gap: 8
+        readonly property int gridW: Math.min(tiles.length, columns) * tileW + (Math.min(tiles.length, columns) - 1) * gap
+
+        Column {
+            id: body
+            width: Math.max(qs.gridW, qs.sliders.length > 0 ? 300 : 0, qs.o("header") ? 220 : 0)
+            spacing: 12
+
+            // the title, and Settings / Edit desktop
+            Item {
+                visible: qs.o("header")
+                width: parent.width
+                height: 26
+                Text {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Quick settings"
+                    color: Theme.text
+                    font.family: Theme.font
+                    font.pixelSize: Theme.textSize * 1.2
+                    font.weight: 700
+                    font.letterSpacing: Theme.letterSpacing
+                }
+                Row {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    IconButton {
+                        icon: "edit"
+                        tip: "Edit desktop"
+                        tipBelow: true
+                        onClicked: {
+                            qs.closePopup();
+                            Panels.editMode = true;
+                        }
+                    }
+                    IconButton {
+                        icon: "settings"
+                        tip: "Settings"
+                        tipBelow: true
+                        onClicked: {
+                            qs.closePopup();
+                            Settings.show("");
+                        }
+                    }
+                }
+            }
+
+            // the tiles
+            Grid {
+                visible: qs.tiles.length > 0
+                anchors.horizontalCenter: parent.horizontalCenter
+                columns: qs.columns
+                spacing: qs.gap
+
+                Repeater {
+                    model: qs.tiles
+
+                    Rectangle {
+                        id: tile
+                        required property string modelData
+                        readonly property var st: qs.info(modelData)
+                        readonly property color tint: st.tint ?? Theme.accent
+                        readonly property color ink: st.on ? Theme.bg : Theme.text
+                        width: qs.tileW
+                        height: qs.tileH
+                        radius: qs.shows === "icon" ? height / 2 : Math.min(Theme.radius + 6, height / 2)
+                        color: st.on ? tint : tileHover.hovered ? Qt.lighter(Theme.pill, 1.35) : Theme.pill
+                        scale: tileMouse.pressed ? 0.95 : 1
+                        Behavior on color {
+                            ColorAnimation {
+                                duration: 140
+                            }
+                        }
+                        Behavior on scale {
+                            NumberAnimation {
+                                duration: 110
+                                easing.type: Easing.OutCubic
+                            }
+                        }
+
+                        HoverHandler {
+                            id: tileHover
+                        }
+                        MouseArea {
+                            id: tileMouse
+                            anchors.fill: parent
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: m => {
+                                if (m.button === Qt.RightButton) {
+                                    const p = qs.pages[tile.modelData];
+                                    if (p) {
+                                        qs.closePopup();
+                                        Settings.show(p);
+                                    }
+                                    return;
+                                }
+                                qs.act(tile.modelData);
+                            }
+                        }
+                        Text {
+                            id: tileIcon
+                            anchors.verticalCenter: parent.verticalCenter
+                            x: qs.shows === "icon" ? (parent.width - width) / 2 : 12
+                            text: tile.st.icon
+                            color: tile.st.on ? tile.ink : tile.tint
+                            font.family: Theme.iconFont
+                            font.pixelSize: Theme.iconSize + 2
+                            font.variableAxes: tile.st.on ? Object.assign({}, Theme.iconAxes, { FILL: 1 }) : Theme.iconAxes
+                        }
+                        Column {
+                            visible: qs.shows !== "icon"
+                            anchors.left: tileIcon.right
+                            anchors.leftMargin: 9
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 0
+                            Text {
+                                width: parent.width
+                                text: tile.st.label
+                                elide: Text.ElideRight
+                                color: tile.ink
+                                font.family: Theme.font
+                                font.pixelSize: Theme.textSize * 0.9
+                                font.weight: 700
+                            }
+                            Text {
+                                visible: qs.shows === "full" && text !== ""
+                                width: parent.width
+                                text: tile.st.sub
+                                elide: Text.ElideRight
+                                color: tile.ink
+                                opacity: 0.7
+                                font.family: Theme.font
+                                font.pixelSize: Theme.textSize * 0.78
+                                font.weight: 600
+                            }
+                        }
+                        HoverTip {
+                            show: tileHover.hovered && qs.shows !== "full"
+                            title: tile.st.label + (tile.st.sub ? " · " + tile.st.sub : "")
+                            detail: qs.pages[tile.modelData] ? "Right-click: its settings" : ""
+                            below: true
+                        }
+                    }
+                }
+            }
+
+            // the sliders
+            Column {
+                visible: qs.sliders.length > 0
+                width: parent.width
+                spacing: 2
+
+                Repeater {
+                    model: qs.sliders.filter(s => s !== "mic" || !!qs.source)
+
+                    Row {
+                        id: srow
+                        required property string modelData
+                        readonly property var node: modelData === "volume" ? qs.sink : modelData === "mic" ? qs.source : null
+                        readonly property bool isMuted: !!node && !!node.audio && node.audio.muted
+                        readonly property int value: modelData === "brightness" ? Display.brightness : node && node.audio ? Math.round(node.audio.volume * 100) : 0
+                        readonly property color tint: modelData === "brightness" ? Theme.yellow : isMuted ? Theme.red : Theme.accent
+                        spacing: 6
+                        height: 32
+
+                        IconButton {
+                            anchors.verticalCenter: parent.verticalCenter
+                            icon: srow.modelData === "brightness" ? "brightness_medium" : srow.modelData === "mic" ? (srow.isMuted ? "mic_off" : "mic") : (srow.isMuted || srow.value === 0 ? "volume_off" : srow.value < 50 ? "volume_down" : "volume_up")
+                            iconColor: srow.tint
+                            tip: srow.modelData === "brightness" ? "Display settings" : srow.isMuted ? "Unmute" : "Mute"
+                            onClicked: {
+                                if (srow.modelData === "brightness") {
+                                    qs.closePopup();
+                                    Settings.show("display");
+                                } else if (srow.node && srow.node.audio) {
+                                    srow.node.audio.muted = !srow.node.audio.muted;
+                                }
+                            }
+                        }
+                        HSlider {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: body.width - Theme.moduleHeight - 44 - 2 * srow.spacing
+                            from: srow.modelData === "brightness" ? (Display.mode === "backlight" ? 1 : 10) : 0
+                            to: 100
+                            stepSize: 1
+                            tint: srow.tint
+                            value: srow.value
+                            onPressedChanged: if (srow.modelData === "brightness")
+                                Display.dragging = pressed
+                            onMoved: {
+                                if (srow.modelData === "brightness") {
+                                    Display.brightness = Math.round(value);
+                                    Display.pushBrightness();
+                                } else if (srow.node && srow.node.audio) {
+                                    srow.node.audio.muted = false;
+                                    srow.node.audio.volume = Math.round(value) / 100;
+                                }
+                            }
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 44
+                            horizontalAlignment: Text.AlignRight
+                            text: srow.value + "%"
+                            color: Theme.text
+                            opacity: 0.7
+                            font.family: Theme.font
+                            font.pixelSize: Theme.textSize * 0.85
+                            font.weight: 700
+                            font.features: { "tnum": 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/Recorder.qml".text = ''
+    import QtQuick
+    import Quickshell
+
+    // ── Screen recorder ── (the bar widget; the recording itself: Recording.qml)
+    // Not recording: click for its popup, what to record and how, and Start. Recording:
+    // a red dot and the time; a click stops it (its "Click while recording" option:
+    // or pauses it, or opens the popup), right-click opens the popup. Also: its tile in
+    // Quick settings, the Capture overlay (Shift + Print), Super + Shift + R.
+    Widget {
+        id: rec
+
+        readonly property string modId: "recorder"
+        readonly property bool hideIdle: Settings.opt(modId, "idle") === "hide"
+        visible: Recording.active || !hideIdle || Panels.editMode
+        takeClicks: Recording.active
+        onTapped: {
+            const c = Settings.opt(modId, "click");
+            if (c === "pause" && Recording.recording)
+                Recording.togglePause();
+            else if (c === "open")
+                openPopup();
+            else
+                Recording.stop();
+        }
+        onOpenChanged: if (open)
+            Recording.loadRecent()
+
+        // ── in the bar ──
+        button: Row {
+            spacing: 6
+            // idle: the icon; counting: the seconds left; dragging an area: its frame,
+            // breathing; recording: a red dot, breathing; paused: ⏸
+            Item {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Theme.iconSize
+                height: Theme.iconSize
+                Text {
+                    anchors.centerIn: parent
+                    visible: Recording.state !== "recording" && Recording.state !== "counting"
+                    text: Recording.paused ? "pause" : Recording.state === "area" ? "crop_free" : Recording.state === "starting" ? "hourglass_top" : (Settings.opt(rec.modId, "icon").trim() || "screen_record")
+                    color: Recording.active ? Theme.red : Settings.tinted(Settings.opt(rec.modId, "tint"), Theme.text)
+                    opacity: Recording.state === "area" ? breath.value : 1
+                    font.family: Theme.iconFont
+                    font.pixelSize: Theme.iconSize
+                    font.variableAxes: Theme.iconAxes
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    visible: Recording.state === "recording"
+                    width: Theme.iconSize * 0.62
+                    height: width
+                    radius: width / 2
+                    color: Theme.red
+                    opacity: 0.55 + 0.45 * breath.value
+                }
+                Text {
+                    anchors.centerIn: parent
+                    visible: Recording.state === "counting"
+                    text: Recording.countdown
+                    color: Theme.red
+                    font.family: Theme.font
+                    font.pixelSize: Theme.textSize * 1.1
+                    font.weight: 800
+                }
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: Recording.recording
+                text: Recording.clock(Recording.elapsed)
+                color: Recording.paused ? Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.6) : Theme.text
+                font.family: Theme.font
+                font.pixelSize: Theme.textSize
+                font.weight: 600
+                font.features: { "tnum": 1 }
+                font.letterSpacing: Theme.letterSpacing
+            }
+        }
+        // the breathing: a slow 1 → 0.35 → 1
+        QtObject {
+            id: breath
+            property real value: 1
+        }
+        SequentialAnimation {
+            running: Recording.state === "recording" || Recording.state === "area"
+            loops: Animation.Infinite
+            onRunningChanged: if (!running)
+                breath.value = 1
+            NumberAnimation { target: breath; property: "value"; to: 0.35; duration: 900; easing.type: Easing.InOutSine }
+            NumberAnimation { target: breath; property: "value"; to: 1; duration: 900; easing.type: Easing.InOutSine }
+        }
+
+        // ── the popup ──
+        Column {
+            id: body
+            width: 360
+            spacing: 12
+
+            // title, and the folder
+            Item {
+                width: parent.width
+                height: 28
+                Text {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Screen recorder"
+                    color: Theme.text
+                    font.family: Theme.font
+                    font.pixelSize: Theme.textSize * 1.2
+                    font.weight: 700
+                    font.letterSpacing: Theme.letterSpacing
+                }
+                IconButton {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon: "folder_open"
+                    tip: "Open " + Recording.folder.replace(Recording.home, "~")
+                    tipBelow: true
+                    onClicked: {
+                        rec.closePopup();
+                        Recording.showFolder();
+                    }
+                }
+            }
+
+            // ── not recording: what, how, Start ──
+            Column {
+                width: parent.width
+                spacing: 10
+                visible: !Recording.recording
+
+                ModOptions {
+                    width: parent.width
+                    modId: rec.modId
+                    keys: ["source", "audio"]
+                    resettable: false
+                }
+                // the rest, folded away until you want them
+                Item {
+                    width: parent.width
+                    height: 22
+                    Text {
+                        id: moreLabel
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: (more.open ? "expand_less" : "expand_more")
+                        color: Theme.text
+                        opacity: 0.55
+                        font.family: Theme.iconFont
+                        font.pixelSize: Theme.iconSize
+                        font.variableAxes: Theme.iconAxes
+                    }
+                    Text {
+                        anchors.left: moreLabel.right
+                        anchors.leftMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Frame rate, quality, file, delay"
+                        color: Theme.text
+                        opacity: moreMouse.containsMouse ? 0.9 : 0.55
+                        font.family: Theme.font
+                        font.pixelSize: Theme.textSize * 0.85
+                        font.weight: 600
+                    }
+                    MouseArea {
+                        id: moreMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: more.open = !more.open
+                    }
+                }
+                ModOptions {
+                    id: more
+                    property bool open: false
+                    visible: open
+                    width: parent.width
+                    modId: rec.modId
+                    keys: ["fps", "quality", "codec", "format", "cursor", "delay", "folder"]
+                }
+                // Start (or, counting down / dragging an area: Cancel)
+                Rectangle {
+                    width: parent.width
+                    height: 40
+                    radius: Math.min(Theme.radius + 4, height / 2)
+                    color: startMouse.containsMouse ? Qt.lighter(Theme.red, 1.08) : Theme.red
+                    scale: startMouse.pressed ? 0.97 : 1
+                    Behavior on scale {
+                        NumberAnimation {
+                            duration: 120
+                        }
+                    }
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 8
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Recording.active ? "close" : "fiber_manual_record"
+                            color: Theme.bg
+                            font.family: Theme.iconFont
+                            font.pixelSize: Theme.iconSize
+                            font.variableAxes: Theme.iconAxes
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Recording.state === "counting" ? "Starting in " + Recording.countdown + " · cancel" : Recording.state === "area" ? "Drag out an area · cancel" : Recording.state === "starting" ? "Starting…" : "Start recording"
+                            color: Theme.bg
+                            font.family: Theme.font
+                            font.pixelSize: Theme.textSize
+                            font.weight: 700
+                        }
+                    }
+                    MouseArea {
+                        id: startMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (Recording.active) {
+                                Recording.stop();
+                                return;
+                            }
+                            // (the popup's gone before it starts: not in the picture)
+                            rec.closePopup();
+                            startSoon.restart();
+                        }
+                    }
+                    Timer {
+                        id: startSoon
+                        interval: rec.closeDuration + 120
+                        onTriggered: Recording.start(rec.QsWindow.window && rec.QsWindow.window.screen ? rec.QsWindow.window.screen.name : "")
+                    }
+                }
+                Text {
+                    width: parent.width
+                    visible: Recording.last === "failed"
+                    text: "The last one didn't start: its notification says why."
+                    wrapMode: Text.Wrap
+                    color: Theme.red
+                    font.family: Theme.font
+                    font.pixelSize: Theme.textSize * 0.85
+                }
+            }
+
+            // ── recording: the time, pause, stop ──
+            Column {
+                width: parent.width
+                spacing: 12
+                visible: Recording.recording
+
+                Column {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 2
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Recording.clock(Recording.elapsed)
+                        color: Recording.paused ? Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.6) : Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: Theme.textSize * 2.6
+                        font.weight: 700
+                        font.features: { "tnum": 1 }
+                    }
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: [Recording.paused ? "Paused" : "Recording", Recording.what === "area" ? "an area" : Recording.what === "portal" ? "a window" : Recording.what, { none: "no sound", desktop: "desktop sound", mic: "the mic", both: "desktop and mic" }[Recording.sound] ?? ""].filter(t => t).join(" · ")
+                        width: Math.min(implicitWidth, body.width)
+                        elide: Text.ElideMiddle
+                        color: Theme.text
+                        opacity: 0.55
+                        font.family: Theme.font
+                        font.pixelSize: Theme.textSize * 0.85
+                        font.weight: 600
+                    }
+                }
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 10
+                    SetButton {
+                        icon: Recording.paused ? "play_arrow" : "pause"
+                        text: Recording.paused ? "Go on" : "Pause"
+                        onClicked: Recording.togglePause()
+                    }
+                    SetButton {
+                        icon: "stop"
+                        text: "Stop and save"
+                        accent: true
+                        tint: Theme.red
+                        onClicked: {
+                            rec.closePopup();
+                            Recording.stop();
+                        }
+                    }
+                }
+            }
+
+            // ── the last few ──
+            Column {
+                width: parent.width
+                spacing: 4
+                visible: Recording.recent.length > 0
+
+                Text {
+                    text: "Recent"
+                    color: Theme.text
+                    opacity: 0.55
+                    font.family: Theme.font
+                    font.pixelSize: Theme.textSize * 0.85
+                    font.weight: 600
+                }
+                Repeater {
+                    model: Recording.recent.slice(0, Math.max(0, Settings.opt(rec.modId, "recent")))
+
+                    Rectangle {
+                        id: row
+                        required property var modelData
+                        width: body.width
+                        height: 46
+                        radius: Theme.radius
+                        color: rowHover.hovered ? Theme.pill : "transparent"
+
+                        HoverHandler {
+                            id: rowHover
+                        }
+                        MouseArea {
+                            id: rowMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                rec.closePopup();
+                                Recording.open(row.modelData.path);
+                            }
+                        }
+                        // the thumbnail (or a film icon, until there is one)
+                        Rectangle {
+                            id: thumbBox
+                            x: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 68
+                            height: 38
+                            radius: Math.max(3, Theme.radius - 3)
+                            color: Theme.pill
+                            clip: true
+                            Image {
+                                id: thumb
+                                anchors.fill: parent
+                                source: row.modelData.thumb
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                cache: false
+                                sourceSize.width: 136
+                            }
+                            Text {
+                                anchors.centerIn: parent
+                                visible: thumb.status !== Image.Ready
+                                text: "movie"
+                                color: Theme.text
+                                opacity: 0.45
+                                font.family: Theme.iconFont
+                                font.pixelSize: Theme.iconSize
+                                font.variableAxes: Theme.iconAxes
+                            }
+                        }
+                        Column {
+                            anchors.left: thumbBox.right
+                            anchors.leftMargin: 10
+                            anchors.right: rowButtons.left
+                            anchors.rightMargin: 6
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 1
+                            Text {
+                                width: parent.width
+                                text: row.modelData.name.replace(/\.[^.]+$/, "")
+                                elide: Text.ElideMiddle
+                                color: Theme.text
+                                font.family: Theme.font
+                                font.pixelSize: Theme.textSize * 0.9
+                                font.weight: 600
+                            }
+                            Text {
+                                text: Recording.ago(row.modelData.time) + " · " + Recording.size(row.modelData.size)
+                                color: Theme.text
+                                opacity: 0.55
+                                font.family: Theme.font
+                                font.pixelSize: Theme.textSize * 0.8
+                            }
+                        }
+                        Row {
+                            id: rowButtons
+                            anchors.right: parent.right
+                            anchors.rightMargin: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            opacity: rowHover.hovered ? 1 : 0
+                            IconButton {
+                                icon: "content_copy"
+                                iconSize: Theme.iconSize - 2
+                                tip: "Copy the file (to paste it in a chat)"
+                                onClicked: Recording.copy(row.modelData.path)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/Recording.qml".text = ''
+    pragma Singleton
+
+    import QtQuick
+    import Quickshell
+    import Quickshell.Io
+    import Quickshell.Hyprland
+
+    // ── Screen recording ── (gpu-screen-recorder, through home.nix's `shell-rec`)
+    // What the Recorder widget, its quick-settings tile, the Capture overlay and
+    // `quickshell ipc call recorder toggle` all use. How it records (where, which audio,
+    // frame rate, quality...) is the Recorder widget's options: Settings.opt("recorder", ...).
+    //
+    // shell-rec runs detached, so a recording goes on through a reload of the shell;
+    // what it's doing is one line in $XDG_RUNTIME_DIR/shell-rec/state, read here.
+    Singleton {
+        id: root
+
+        readonly property string script: "${recScript}"
+        readonly property string stateFile: Quickshell.env("XDG_RUNTIME_DIR") + "/shell-rec/state"
+        readonly property string home: Quickshell.env("HOME")
+
+        // idle · counting (the delay before it starts) · starting · area (dragging one
+        // out) · recording · paused
+        property string state: "idle"
+        property real since: 0          // when it started (s since 1970)
+        property real pausedFor: 0      // s spent paused so far
+        property real pausedAt: 0       // when it was paused (while it is)
+        property string file: ""        // the one being recorded, or the last one
+        property string what: ""        // what it's recording: a monitor's name, "area", "portal"
+        property string sound: ""       // and which sound: none, desktop, mic, both
+        property string last: ""        // how the last one went: saved, failed, cancelled
+        property int countdown: 0       // s left of the delay
+
+        readonly property bool active: state !== "idle"
+        readonly property bool recording: state === "recording" || state === "paused"
+        readonly property bool paused: state === "paused"
+
+        // seconds recorded so far (not counting pauses)
+        property real now: Date.now() / 1000
+        readonly property int elapsed: recording ? Math.max(0, Math.floor((paused ? pausedAt : now) - since - pausedFor)) : 0
+        function clock(s) {
+            const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
+            const two = n => (n < 10 ? "0" : "") + n;
+            return (h > 0 ? h + ":" + two(m) : m) + ":" + two(x);
+        }
+        Timer {
+            running: root.recording && !root.paused
+            interval: 250
+            repeat: true
+            triggeredOnStart: true
+            onTriggered: root.now = Date.now() / 1000
+        }
+
+        // the folder (its Folder option; ~ works), and where a new one goes
+        readonly property string folder: {
+            const f = String(Settings.opt("recorder", "folder") || "").trim();
+            return f === "" ? home + "/Videos/Recordings" : f.replace(/^~(?=\/|$)/, home);
+        }
+
+        function opt(k) {
+            return Settings.opt("recorder", k);
+        }
+        // gpu-screen-recorder's options, from the widget's
+        function args() {
+            const a = ["-f", String(opt("fps")), "-q", opt("quality"), "-cursor", opt("cursor") ? "yes" : "no"];
+            if (opt("codec") !== "auto")
+                a.push("-k", opt("codec"));
+            const audio = { desktop: "default_output", mic: "default_input", both: "default_output|default_input" }[opt("audio")];
+            if (audio)
+                a.push("-a", audio);
+            return a;
+        }
+
+        // ── start, stop, pause ──
+        // screenName: the monitor to record when it's set to a whole screen ("" = the one
+        // you're on). After the Delay option's countdown, if there is one (or `delay`
+        // seconds: the Capture card's own delay).
+        property string pendingScreen: ""
+        function start(screenName, delay) {
+            if (active)
+                return;
+            pendingScreen = screenName || "";
+            last = "";
+            const d = delay !== undefined && delay > 0 ? delay : Number(opt("delay")) || 0;
+            if (d > 0) {
+                countdown = d;
+                state = "counting";
+                tick.restart();
+            } else {
+                launch();
+            }
+        }
+        Timer {
+            id: tick
+            interval: 1000
+            repeat: true
+            onTriggered: {
+                root.countdown--;
+                if (root.countdown <= 0) {
+                    tick.stop();
+                    root.launch();
+                }
+            }
+        }
+        function launch() {
+            const src = opt("source");
+            const mon = pendingScreen !== "" ? pendingScreen : Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : "screen";
+            const out = folder + "/Recording " + Qt.formatDateTime(new Date(), "yyyy-MM-dd HH-mm-ss") + "." + opt("format");
+            file = out;
+            what = src === "screen" ? mon : src;
+            sound = opt("audio");
+            state = "starting";
+            startedAt = Date.now();
+            Quickshell.execDetached([script, "start", out, src === "screen" ? mon : src].concat(args()));
+            poll.restart();
+        }
+        property double startedAt: 0
+        function stop() {
+            if (state === "counting") {
+                tick.stop();
+                state = "idle";
+                return;
+            }
+            if (active)
+                Quickshell.execDetached([script, "stop"]);
+            poll.restart();
+        }
+        function togglePause() {
+            if (recording)
+                Quickshell.execDetached([script, "pause"]);
+            poll.restart();
+        }
+        function toggle(screenName) {
+            if (active)
+                stop();
+            else
+                start(screenName);
+        }
+
+        // ── what shell-rec says ──
+        // Read once at the start (a recording from before a reload carries on), then
+        // every moment while one's going.
+        Timer {
+            id: poll
+            interval: 300
+            repeat: true
+            running: root.active && root.state !== "counting"
+            onTriggered: stateView.reload()
+        }
+        FileView {
+            id: stateView
+            path: root.stateFile
+            printErrors: false
+            onLoaded: root.read(text())
+            onLoadFailed: root.read("")
+        }
+        signal saved(string file)
+        signal failed(string file)
+        function read(t) {
+            const f = t.replace(/\n$/, "").split("\t");
+            const st = f.length >= 7 ? f[0] : "";
+            const live = st === "area" || st === "recording" || st === "paused";
+            // starting: until shell-rec writes this one down (5 s, or it never started)
+            if (state === "starting" && (f.length < 7 || f[5] !== file)) {
+                if (Date.now() - startedAt > 5000) {
+                    state = "idle";
+                    last = "failed";
+                }
+                return;
+            }
+            if (live) {
+                const was = state;
+                state = st;
+                since = Number(f[2]) || 0;
+                pausedFor = Number(f[3]) || 0;
+                pausedAt = Number(f[4]) || 0;
+                file = f[5];
+                if (was !== st)
+                    now = Date.now() / 1000;
+                return;
+            }
+            // it's over (or there was nothing): saved, failed or cancelled
+            if (state !== "idle" && state !== "counting") {
+                state = "idle";
+                last = st;
+                if (st === "saved") {
+                    Sounds.play("screen-capture");
+                    saved(f[5]);
+                } else if (st === "failed") {
+                    failed(f[5]);
+                }
+            }
+        }
+        Component.onCompleted: stateView.reload()
+
+        // ── the last few in the folder ──
+        // [{ path, name, size (bytes), time (ms) }], newest first; the popup asks
+        property var recent: []
+        function loadRecent() {
+            if (!lister.running)
+                lister.running = true;
+        }
+        onSaved: loadRecent()
+        // (newest first: modified time, size, name; and its thumbnail, if shell-rec made one)
+        Process {
+            id: lister
+            command: ["sh", "-c", [
+                    'cd "$1" 2>/dev/null || exit 0',
+                    'find . -maxdepth 1 -type f \\( -name "*.mp4" -o -name "*.mkv" -o -name "*.webm" \\) -printf "%T@\\t%s\\t%f\\n" | sort -rn | head -n 8 |',
+                    'while IFS="$(printf "\\t")" read -r t s f; do',
+                    '    th="$2/$f.jpg"; [ -e "$th" ] || th=""',
+                    '    printf "%s\\t%s\\t%s\\t%s\\n" "$t" "$s" "$f" "$th"',
+                    'done'
+                ].join("\n"), "sh", root.folder, root.home + "/.cache/shell-rec"]
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    root.recent = text.split("\n").filter(l => l !== "").map(l => {
+                        const f = l.split("\t");
+                        return { time: Number(f[0]) * 1000, size: Number(f[1]), name: f[2], path: root.folder + "/" + f[2], thumb: f[3] ? "file://" + f[3] : "" };
+                    });
+                }
+            }
+        }
+        function open(path) {
+            Quickshell.execDetached(["${pkgs.xdg-utils}/bin/xdg-open", path]);
+        }
+        function showFolder() {
+            Quickshell.execDetached(["sh", "-c", 'mkdir -p "$1" && exec ${pkgs.xdg-utils}/bin/xdg-open "$1"', "sh", folder]);
+        }
+        // onto the clipboard as a file, to paste into a chat or a file manager
+        function copy(path) {
+            Quickshell.execDetached(["sh", "-c", 'printf "file://%s\\n" "$1" | exec ${pkgs.wl-clipboard}/bin/wl-copy -t text/uri-list', "sh", path]);
+        }
+        function size(b) {
+            return b >= 1073741824 ? (b / 1073741824).toFixed(1) + " GB" : b >= 1048576 ? Math.round(b / 1048576) + " MB" : Math.max(1, Math.round(b / 1024)) + " kB";
+        }
+        function ago(ms) {
+            const s = (Date.now() - ms) / 1000;
+            if (s < 60)
+                return "Just now";
+            if (s < 3600)
+                return Math.floor(s / 60) + " min ago";
+            if (s < 86400)
+                return Math.floor(s / 3600) + " h ago";
+            return Qt.formatDateTime(new Date(ms), "ddd d MMM");
+        }
+    }
+  '';
+
+  xdg.configFile."quickshell/SetAdvanced.qml".text = ''
+    import QtQuick
+    import Quickshell
+
+    // Settings → Every setting: all of the shell's settings on one page, by name, for
+    // when you know what you want to change, or want to change something no page has
+    // a control for. Search them, show only the ones you've changed, put one back
+    // (↺), go to its own page (→), copy them all out as JSON or read them back in
+    // (from the clipboard: to keep, or to move to another computer).
+    // The bar widgets' own options are here too, under Bar widgets.
+    // What each setting is: `meta` below (its name, a line about it, its page, and
+    // for numbers the range and step; for a few words the choices).
+    Column {
+        id: page
+        spacing: 22
+
+        readonly property string fonts: "${fontCmd}"
+        property string query: ""
+        property bool changedOnly: false
+        property string note: ""            // what Export / Import / Reset just did
+        property var undoSnap: null          // the settings before the last Import / Reset
+
+        // ── what there is ──
+        // group: [ key: { l: name, d: what it does, p: its page, t: type (bool, number,
+        // choice, text, font), from / to / step / dec / unit (numbers), ch: [[value,
+        // name]...] (choices) } ]
+        readonly property var anims: [["slide", "Slide"], ["fade", "Fade"], ["pop", "Pop"], ["none", "None"]]
+        readonly property var styles: [["smooth", "Smooth"], ["floating", "Floating"], ["pill", "Pill"]]
+        readonly property var groups: [
+            { title: "Bar", keys: ["barHeight", "moduleHeight", "spacing", "radius", "textSize", "iconSize", "barStyle", "barMargin", "floatRadius", "barCurve", "popupStyle", "popupCurve", "popupCorner", "barFullscreen", "mainScreen"] },
+            { title: "Look", keys: ["glassOpacity", "shading", "neuLight", "neuSurface", "neuIntensity", "neuAuto", "neuDistance", "neuSoft", "neuPills", "surfaceBase", "surfaceTint", "pillTint", "borderWidth", "borderColor", "borderOpacity", "borderPills", "iconFill"] },
+            { title: "Fonts", keys: ["uiFont", "monoFont", "appFont", "appMonoFont", "appFontSize", "termFont", "termFontSize"] },
+            { title: "Motion", keys: ["animScale", "popupAnim", "menuAnim", "toastAnim", "overlayAnim", "dockAnim", "wsAnim", "panelAnim", "editZoom", "scrollSpeed"] },
+            { title: "Dock", keys: ["dock", "dockStyle", "dockGap", "dockIconSize", "dockSlotPad", "dockPadding", "dockCurve", "dockCorner", "dockHideDelay", "dockPreviewDelay", "dockStayUp", "dockTray", "dockMagnify", "dockFullscreen"] },
+            { title: "Workspaces dock", keys: ["wsDock", "wsStyle", "wsGap", "wsCell", "wsIconSize", "wsMaxIcons", "wsPadding", "wsCurve", "wsCorner", "wsHideDelay", "wsFullscreen"] },
+            { title: "Notifications and sound", keys: ["dnd", "toastSeconds", "toastMax", "notifSounds", "uiSounds", "osd", "osdSound"] },
+            { title: "Clock, battery, system monitor", keys: ["clock24", "clockDate", "batteryLow", "batteryCritical", "sysmonHistory", "sysmonBar"] },
+            { title: "Music", keys: ["musicDir", "ytdlpOptions", "downloadDir", "downloadName"] }
+        ]
+        readonly property var meta: ({
+                barHeight: { l: "Bar height", p: "bar", t: "number", from: 24, to: 64, unit: " px" },
+                moduleHeight: { l: "Widget height", d: "The pills and buttons on the bar", p: "bar", t: "number", from: 16, to: 52, unit: " px" },
+                spacing: { l: "Spacing", d: "Between the things on the bar", p: "bar", t: "number", from: 0, to: 24, unit: " px" },
+                radius: { l: "Roundness", d: "Pills, rows, buttons, the bar's curves", p: "style", t: "number", from: 0, to: 24, unit: " px" },
+                textSize: { l: "Text size", p: "fonts", t: "number", from: 9, to: 20, step: 0.5, dec: 1, unit: " px" },
+                iconSize: { l: "Icon size", p: "fonts", t: "number", from: 10, to: 32, unit: " px" },
+                barStyle: { l: "Bar style", d: "Smooth melts into the edge; Minimal has no background", p: "bar", t: "choice", ch: [["smooth", "Smooth"], ["floating", "Floating"], ["pill", "Pill"], ["minimal", "Minimal"]] },
+                barMargin: { l: "Bar gap", d: "Floating or pill: from the screen's edge", p: "bar", t: "number", from: 0, to: 40, unit: " px" },
+                floatRadius: { l: "Floating roundness", d: "The corners of anything floating", p: "style", t: "number", from: 0, to: 40, unit: " px" },
+                barCurve: { l: "Bar curves", d: "Smooth: the curves under its two ends", p: "bar", t: "bool" },
+                popupStyle: { l: "Popup style", d: "Auto: like the bar", p: "style", t: "choice", ch: [["auto", "Auto"], ["smooth", "Smooth"], ["floating", "Floating"], ["pill", "Pill"]] },
+                popupCurve: { l: "Popup curves", d: "Where a popup melts into the bar", p: "bar", t: "number", from: 0, to: 40, unit: " px" },
+                popupCorner: { l: "Popup corners", p: "bar", t: "number", from: 0, to: 40, unit: " px" },
+                barFullscreen: { l: "Bar over fullscreen", d: "Push the top edge to bring it out over a fullscreen window", p: "bar", t: "bool" },
+                mainScreen: { l: "Main screen", d: "For widgets set to show only there (a monitor's name; empty: the first)", p: "bar", t: "text", hint: "DP-1" },
+                glassOpacity: { l: "Glass opacity", d: "Bar, popups, docks: 1 solid, 0 clear", p: "style", t: "number", from: 0, to: 1, step: 0.05, dec: 2 },
+                shading: { l: "Shading", d: "Raised (neumorphic) or none", p: "style", t: "choice", ch: [["neumorphic", "Raised"], ["flat", "Flat"]] },
+                neuLight: { l: "Light from", p: "style", t: "choice", ch: [["top-left", "Top left"], ["top-right", "Top right"], ["bottom-left", "Bottom left"], ["bottom-right", "Bottom right"]] },
+                neuSurface: { l: "Surface", d: "Flat, bulging out, dipping in", p: "style", t: "choice", ch: [["flat", "Flat"], ["convex", "Convex"], ["concave", "Concave"]] },
+                neuIntensity: { l: "Shading strength", p: "style", t: "number", from: 0, to: 1, step: 0.05, dec: 2 },
+                neuAuto: { l: "Shading depth from size", d: "Bigger things sit higher", p: "style", t: "bool" },
+                neuDistance: { l: "Shading distance", d: "How far the shadows sit off (when not from size)", p: "style", t: "number", from: 1, to: 20, unit: " px" },
+                neuSoft: { l: "Shading softness", d: "Blur, as a share of the distance", p: "style", t: "number", from: 1, to: 4, step: 0.1, dec: 1, unit: "×" },
+                neuPills: { l: "Shade the bar's pills", p: "style", t: "bool" },
+                surfaceBase: { l: "Surface color", d: "The theme color under the glass", p: "style", t: "choice", ch: [["bg", "Background"], ["surface", "Surface"], ["bgDim", "Dim"], ["overlay", "Overlay"]] },
+                surfaceTint: { l: "Surface tint", d: "Accent mixed in", p: "style", t: "number", from: 0, to: 0.4, step: 0.02, dec: 2 },
+                pillTint: { l: "Pill tint", d: "Accent mixed into pills and buttons", p: "style", t: "number", from: 0, to: 0.4, step: 0.02, dec: 2 },
+                borderWidth: { l: "Border", d: "Round the bar, docks, popups (0: none)", p: "style", t: "number", from: 0, to: 4, unit: " px" },
+                borderColor: { l: "Border color", p: "style", t: "choice", ch: [["subtle", "Subtle"], ["theme", "Theme's"], ["accent", "Accent"]] },
+                borderOpacity: { l: "Border opacity", p: "style", t: "number", from: 0, to: 1, step: 0.05, dec: 2 },
+                borderPills: { l: "Border on pills", p: "style", t: "bool" },
+                iconFill: { l: "Filled icons", p: "style", t: "bool" },
+                uiFont: { l: "Shell font", d: "Empty: SFMono Nerd Font", p: "fonts", t: "font", fallback: "SFMono Nerd Font" },
+                monoFont: { l: "Shell's monospace", d: "Its code boxes", p: "fonts", t: "font", fallback: "SFMono Nerd Font" },
+                appFont: { l: "Apps' font", d: "GTK and Qt apps", p: "fonts", t: "font", fallback: "${fontDefaults.ui}" },
+                appMonoFont: { l: "Apps' monospace", p: "fonts", t: "font", fallback: "${fontDefaults.mono}" },
+                appFontSize: { l: "Apps' font size", p: "fonts", t: "number", from: 7, to: 20, step: 0.5, dec: 1, unit: " pt" },
+                termFont: { l: "Terminal font", d: "kitty", p: "fonts", t: "font", fallback: "${fontDefaults.mono}" },
+                termFontSize: { l: "Terminal font size", p: "fonts", t: "number", from: 7, to: 24, step: 0.5, dec: 1, unit: " pt" },
+                animScale: { l: "Animation speed", d: "Times every animation takes (0.5: twice as fast; 0: none)", p: "animations", t: "number", from: 0, to: 3, step: 0.1, dec: 1, unit: "×" },
+                popupAnim: { l: "Popups", p: "animations", t: "choice", ch: anims },
+                menuAnim: { l: "Menus", p: "animations", t: "choice", ch: anims },
+                toastAnim: { l: "Notifications", p: "animations", t: "choice", ch: anims },
+                overlayAnim: { l: "Launcher, overview…", p: "animations", t: "choice", ch: anims },
+                dockAnim: { l: "Dock", p: "animations", t: "choice", ch: anims },
+                wsAnim: { l: "Workspaces dock", p: "animations", t: "choice", ch: anims },
+                panelAnim: { l: "Panels' auto-hide", p: "animations", t: "choice", ch: anims },
+                editZoom: { l: "Edit desktop zooms out", p: "animations", t: "bool" },
+                scrollSpeed: { l: "Scroll speed", d: "The mouse wheel in the shell's lists (1: Qt's own)", p: "animations", t: "number", from: 0.5, to: 5, step: 0.25, dec: 2, unit: "×" },
+                dock: { l: "Dock", d: "At the bottom", p: "docks", t: "bool" },
+                dockStyle: { l: "Dock style", p: "docks", t: "choice", ch: styles },
+                dockGap: { l: "Dock gap", d: "Floating or pill: from the screen's edge", p: "docks", t: "number", from: 0, to: 40, unit: " px" },
+                dockIconSize: { l: "Dock icons", p: "docks", t: "number", from: 20, to: 72, unit: " px" },
+                dockSlotPad: { l: "Room round each icon", p: "docks", t: "number", from: 0, to: 32, unit: " px" },
+                dockPadding: { l: "Dock padding", p: "docks", t: "number", from: 0, to: 24, unit: " px" },
+                dockCurve: { l: "Dock curves", p: "docks", t: "number", from: 0, to: 40, unit: " px" },
+                dockCorner: { l: "Dock corners", p: "docks", t: "number", from: 0, to: 40, unit: " px" },
+                dockHideDelay: { l: "Dock hides after", p: "docks", t: "number", from: 0, to: 3000, step: 50, unit: " ms" },
+                dockPreviewDelay: { l: "Window previews after", d: "Pointing at an app", p: "docks", t: "number", from: 0, to: 2000, step: 50, unit: " ms" },
+                dockStayUp: { l: "Dock never hides", p: "docks", t: "bool" },
+                dockTray: { l: "Tray in the dock", p: "docks", t: "bool" },
+                dockMagnify: { l: "Magnify", d: "The icons swell under the mouse", p: "docks", t: "bool" },
+                dockFullscreen: { l: "Dock over fullscreen", p: "docks", t: "bool" },
+                wsDock: { l: "Workspaces dock", d: "At the left edge", p: "docks", t: "bool" },
+                wsStyle: { l: "Its style", p: "docks", t: "choice", ch: styles },
+                wsGap: { l: "Its gap", p: "docks", t: "number", from: 0, to: 40, unit: " px" },
+                wsCell: { l: "A workspace's row", p: "docks", t: "number", from: 28, to: 80, unit: " px" },
+                wsIconSize: { l: "Its icons", p: "docks", t: "number", from: 12, to: 40, unit: " px" },
+                wsMaxIcons: { l: "Icons per workspace", p: "docks", t: "number", from: 1, to: 10 },
+                wsPadding: { l: "Its padding", p: "docks", t: "number", from: 0, to: 24, unit: " px" },
+                wsCurve: { l: "Its curves", p: "docks", t: "number", from: 0, to: 40, unit: " px" },
+                wsCorner: { l: "Its corners", p: "docks", t: "number", from: 0, to: 40, unit: " px" },
+                wsHideDelay: { l: "Hides after", p: "docks", t: "number", from: 0, to: 3000, step: 50, unit: " ms" },
+                wsFullscreen: { l: "Over fullscreen", p: "docks", t: "bool" },
+                dnd: { l: "Do not disturb", d: "No popups or sounds (critical ones still come)", p: "notifications", t: "bool" },
+                toastSeconds: { l: "Popups stay", p: "notifications", t: "number", from: 2, to: 60, unit: " s" },
+                toastMax: { l: "Popups at once", p: "notifications", t: "number", from: 1, to: 10 },
+                notifSounds: { l: "Notification sounds", p: "notifications", t: "bool" },
+                uiSounds: { l: "Other sounds", d: "Everything else the shell plays", p: "notifications", t: "bool" },
+                osd: { l: "Volume and brightness pill", d: "When the keys are pressed", p: "overlays", t: "bool" },
+                osdSound: { l: "Volume keys tick", p: "overlays", t: "bool" },
+                clock24: { l: "24-hour clock", p: "general", t: "bool" },
+                clockDate: { l: "Date before the time", p: "general", t: "bool" },
+                batteryLow: { l: "Battery low at", p: "power", t: "number", from: 5, to: 50, unit: "%" },
+                batteryCritical: { l: "Battery critical at", p: "power", t: "number", from: 1, to: 25, unit: "%" },
+                sysmonHistory: { l: "Graph spans", p: "sysmon", t: "number", from: 20, to: 600, step: 10, unit: " s" },
+                sysmonBar: { l: "System monitor shows", p: "sysmon", t: "choice", ch: [["temp", "CPU temp"], ["cpu", "CPU %"], ["mem", "Memory %"], ["gpu", "GPU %"]] },
+                musicDir: { l: "Music folder", d: "Empty: ~/Music", p: "media", t: "text", hint: "~/Music" },
+                ytdlpOptions: { l: "yt-dlp's options", d: "Downloading songs (empty: best audio as FLAC, with its cover and tags)", p: "media", t: "text", hint: "-f bestaudio --extract-audio …", mono: true, wide: true },
+                downloadDir: { l: "Download to", d: "Empty: the music folder", p: "media", t: "text", hint: "~/Music" },
+                downloadName: { l: "Downloads' names", d: "yt-dlp's output template (empty: Artist - Title)", p: "media", t: "text", hint: "%(artist)s - %(title)s", mono: true }
+            })
+
+        // ── reading and changing them ──
+        function isChanged(k) {
+            return JSON.stringify(Settings.v[k]) !== JSON.stringify(Settings.defaults[k]);
+        }
+        function matches(k) {
+            const m = meta[k];
+            const q = query.trim().toLowerCase();
+            if (changedOnly && !isChanged(k))
+                return false;
+            return q === "" || k.toLowerCase().includes(q) || m.l.toLowerCase().includes(q) || (m.d || "").toLowerCase().includes(q);
+        }
+        function set(k, v) {
+            Settings.v[k] = v;
+            after(k);
+        }
+        // some are put in place outside the shell too (Settings → Fonts does the same)
+        function after(k) {
+            if (["appFont", "appMonoFont", "appFontSize"].includes(k))
+                Quickshell.execDetached([fonts, "apps", Settings.v.appFont, String(Settings.v.appFontSize), Settings.v.appMonoFont]);
+            else if (["termFont", "termFontSize"].includes(k))
+                Quickshell.execDetached([fonts, "terminal", Settings.v.termFont, String(Settings.v.termFontSize)]);
+            else if (k === "uiFont")
+                Quickshell.execDetached([fonts, "shell", Settings.v.uiFont]);
+        }
+        readonly property var allKeys: [].concat(...groups.map(g => g.keys))
+        readonly property int changedCount: {
+            let n = allKeys.filter(k => isChanged(k)).length;
+            return n + Object.keys(Settings.v.modOpts).length;
+        }
+
+        // ── out and back in ──
+        // Everything that isn't its default (and the bar's widgets, if moved), as JSON
+        // on the clipboard. Reading it back in sets what it names; the rest stays.
+        readonly property var portable: allKeys.concat(["barLeft", "barRight", "modOpts"])
+        function snapshot() {
+            const o = {};
+            for (const k of portable)
+                o[k] = JSON.parse(JSON.stringify(Settings.v[k]));
+            return o;
+        }
+        function exportAll() {
+            const o = {};
+            for (const k of portable)
+                if (isChanged(k))
+                    o[k] = Settings.v[k];
+            Quickshell.execDetached(["sh", "-c", 'printf "%s" "$1" | exec ${pkgs.wl-clipboard}/bin/wl-copy', "sh", JSON.stringify(o, null, 2)]);
+            note = "Copied " + Object.keys(o).length + (Object.keys(o).length === 1 ? " setting" : " settings") + " to the clipboard, as JSON";
+        }
+        function importAll() {
+            let o;
+            try {
+                o = JSON.parse(Quickshell.clipboardText);
+            } catch (e) {
+                note = "The clipboard doesn't hold settings (it isn't JSON)";
+                return;
+            }
+            if (!o || typeof o !== "object" || Array.isArray(o)) {
+                note = "The clipboard doesn't hold settings";
+                return;
+            }
+            const before = snapshot();
+            let n = 0, skipped = 0;
+            for (const k in o) {
+                const want = typeof Settings.defaults[k];
+                if (portable.includes(k) && (typeof o[k] === want || (want === "object" && o[k] !== null))) {
+                    Settings.v[k] = o[k];
+                    after(k);
+                    n++;
+                } else {
+                    skipped++;
+                }
+            }
+            undoSnap = n > 0 ? before : null;
+            note = "Read in " + n + (n === 1 ? " setting" : " settings") + (skipped > 0 ? " · " + skipped + " not known here, left out" : "");
+        }
+        function resetChanged() {
+            undoSnap = snapshot();
+            let n = 0;
+            for (const k of portable)
+                if (isChanged(k)) {
+                    Settings.v[k] = Settings.defaults[k];
+                    after(k);
+                    n++;
+                }
+            note = "Put " + n + (n === 1 ? " setting" : " settings") + " back to how they came";
+        }
+        function undo() {
+            if (!undoSnap)
+                return;
+            for (const k in undoSnap)
+                if (JSON.stringify(Settings.v[k]) !== JSON.stringify(undoSnap[k])) {
+                    Settings.v[k] = undoSnap[k];
+                    after(k);
+                }
+            undoSnap = null;
+            note = "Undone";
+        }
+
+        // ── the top: search, changed only, out / in ──
+        Column {
+            width: parent.width
+            spacing: 10
+
+            Row {
+                width: parent.width
+                spacing: 8
+                SetField {
+                    id: search
+                    width: parent.width - changedChip.width - exportBtn.width - importBtn.width - 3 * parent.spacing
+                    placeholder: "Find a setting (its name, or what it does)"
+                    text: page.query
+                    onEdited: t => page.query = t
+                    onEscaped: page.query = ""
+                }
+                Chip {
+                    id: changedChip
+                    anchors.verticalCenter: parent.verticalCenter
+                    label: "Changed" + (page.changedCount > 0 ? " · " + page.changedCount : "")
+                    selected: page.changedOnly
+                    onClicked: page.changedOnly = !page.changedOnly
+                }
+                SetButton {
+                    id: exportBtn
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon: "upload"
+                    text: "Export"
+                    onClicked: page.exportAll()
+                }
+                SetButton {
+                    id: importBtn
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon: "download"
+                    text: "Import"
+                    onClicked: page.importAll()
+                }
+            }
+            Item {
+                width: parent.width
+                height: 26
+                Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: page.note !== "" ? page.note : "Export copies what you've changed; Import reads it back from the clipboard"
+                    color: Theme.text
+                    opacity: page.note !== "" ? 0.8 : 0.45
+                    font.family: Theme.font
+                    font.pixelSize: 12
+                }
+                Row {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 6
+                    SetButton {
+                        visible: page.undoSnap !== null
+                        icon: "undo"
+                        text: "Undo"
+                        onClicked: page.undo()
+                    }
+                    SetButton {
+                        id: resetAll
+                        property bool asking: false
+                        visible: page.changedCount > 0
+                        icon: asking ? "warning" : "restart_alt"
+                        text: asking ? "Sure? All " + page.changedCount + " back" : "Reset all"
+                        tint: asking ? Theme.red : Theme.accent
+                        accent: asking
+                        onClicked: {
+                            if (!asking) {
+                                asking = true;
+                                unask.restart();
+                                return;
+                            }
+                            asking = false;
+                            page.resetChanged();
+                        }
+                        Timer {
+                            id: unask
+                            interval: 3000
+                            onTriggered: resetAll.asking = false
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── one row ──
+        component AdvRow: Item {
+            id: row
+            property string k: ""
+            readonly property var m: page.meta[k] || { l: k, t: "text" }
+            readonly property bool changed: page.isChanged(k)
+            width: parent ? parent.width : 600
+            implicitHeight: Math.max(texts.implicitHeight, editor.height) + 22
+
+            Rectangle {
+                visible: row.y > 0
+                x: 16
+                width: parent.width - 32
+                height: 1
+                color: Theme.pill
+            }
+            // changed: a dot in the accent color by its name
+            Rectangle {
+                visible: row.changed
+                x: 6
+                anchors.verticalCenter: texts.verticalCenter
+                width: 5
+                height: 5
+                radius: 2.5
+                color: Theme.accent
+            }
+            Column {
+                id: texts
+                x: 16
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - editor.width - tools.width - 56
+                spacing: 2
+                Row {
+                    spacing: 8
+                    Text {
+                        text: row.m.l
+                        color: Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: 13
+                        font.weight: 600
+                        font.letterSpacing: Theme.letterSpacing
+                    }
+                    Text {
+                        anchors.baseline: parent.children[0].baseline
+                        text: row.k
+                        color: Theme.text
+                        opacity: 0.35
+                        font.family: Theme.mono
+                        font.pixelSize: 11
+                    }
+                }
+                Text {
+                    width: parent.width
+                    visible: text !== ""
+                    text: row.m.d || ""
+                    wrapMode: Text.Wrap
+                    color: Theme.text
+                    opacity: 0.55
+                    font.family: Theme.font
+                    font.pixelSize: 12
+                }
+            }
+            Loader {
+                id: editor
+                anchors.right: tools.left
+                anchors.rightMargin: 8
+                anchors.verticalCenter: parent.verticalCenter
+                readonly property string k: row.k
+                readonly property var m: row.m
+                sourceComponent: ({ bool: boolEd, number: numEd, choice: choiceEd, font: fontEd }[row.m.t]) ?? textEd
+            }
+            Row {
+                id: tools
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                IconButton {
+                    opacity: row.changed ? 1 : 0
+                    enabled: row.changed
+                    icon: "restart_alt"
+                    iconSize: 16
+                    tip: "Back to " + JSON.stringify(Settings.defaults[row.k])
+                    onClicked: page.set(row.k, Settings.defaults[row.k])
+                }
+                IconButton {
+                    icon: "arrow_forward"
+                    iconSize: 16
+                    tip: "Its page"
+                    onClicked: Settings.page = row.m.p
+                }
+            }
+        }
+
+        // ── the editors (a Loader each: `parent.k` is the setting) ──
+        Component {
+            id: boolEd
+            SetSwitch {
+                checked: !!Settings.v[parent.k]
+                onToggled: on => page.set(parent.k, on)
+            }
+        }
+        Component {
+            id: choiceEd
+            SetChoice {
+                width: fitWidth
+                options: parent.m.ch.map(c => ({ id: c[0], label: c[1] }))
+                current: Settings.v[parent.k]
+                onPicked: v => page.set(parent.k, v)
+            }
+        }
+        Component {
+            id: fontEd
+            SetFont {
+                current: Settings.v[parent.k]
+                fallback: parent.m.fallback || ""
+                onPicked: f => page.set(parent.k, f)
+            }
+        }
+        Component {
+            id: textEd
+            SetField {
+                id: tf
+                width: parent.m.wide ? 300 : 190
+                mono: !!parent.m.mono
+                placeholder: parent.m.hint || ""
+                text: String(Settings.v[parent.k] ?? "")
+                onEdited: t => {
+                    tf.text = t;
+                    tfLater.restart();
+                }
+                onAccepted: {
+                    tfLater.stop();
+                    page.set(parent.k, tf.text);
+                }
+                Timer {
+                    id: tfLater
+                    interval: 700
+                    onTriggered: page.set(tf.parent.k, tf.text)
+                }
+            }
+        }
+        // a number: – [ 12 ] + (type one in, Enter; or the buttons; or scroll over it)
+        Component {
+            id: numEd
+            Row {
+                id: nb
+                readonly property real step: parent.m.step ?? 1
+                readonly property int dec: parent.m.dec ?? 0
+                readonly property real lo: parent.m.from ?? -1e9
+                readonly property real hi: parent.m.to ?? 1e9
+                readonly property real value: Number(Settings.v[parent.k])
+                function put(v) {
+                    v = Math.max(lo, Math.min(hi, Math.round(v / step) * step));
+                    page.set(parent.k, Number(v.toFixed(dec)));
+                }
+                spacing: 2
+                IconButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon: "remove"
+                    iconSize: 15
+                    opacity: nb.value > nb.lo ? 1 : 0.3
+                    onClicked: nb.put(nb.value - nb.step)
+                }
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 64
+                    height: 28
+                    radius: 8
+                    color: Theme.pill
+                    border.width: input.activeFocus ? 1 : 0
+                    border.color: Theme.accent
+                    TextInput {
+                        id: input
+                        anchors.fill: parent
+                        anchors.leftMargin: 6
+                        anchors.rightMargin: 6
+                        verticalAlignment: TextInput.AlignVCenter
+                        horizontalAlignment: TextInput.AlignHCenter
+                        color: Theme.text
+                        selectByMouse: true
+                        font.family: Theme.font
+                        font.pixelSize: 13
+                        font.weight: 600
+                        font.features: { "tnum": 1 }
+                        text: nb.value.toFixed(nb.dec)
+                        validator: DoubleValidator {
+                            notation: DoubleValidator.StandardNotation
+                        }
+                        onEditingFinished: {
+                            const v = Number(text.replace(",", "."));
+                            if (!isNaN(v))
+                                nb.put(v);
+                            text = Qt.binding(() => nb.value.toFixed(nb.dec));
+                        }
+                    }
+                    WheelHandler {
+                        onWheel: e => nb.put(nb.value + (e.angleDelta.y > 0 ? 1 : -1) * nb.step)
+                    }
+                }
+                IconButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon: "add"
+                    iconSize: 15
+                    opacity: nb.value < nb.hi ? 1 : 0.3
+                    onClicked: nb.put(nb.value + nb.step)
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 30
+                    text: parent.parent.m.unit || ""
+                    color: Theme.text
+                    opacity: 0.5
+                    font.family: Theme.font
+                    font.pixelSize: 12
+                }
+            }
+        }
+
+        // ── the settings, in groups ──
+        Repeater {
+            model: page.groups
+            SetSection {
+                id: sec
+                required property var modelData
+                readonly property var shown: modelData.keys.filter(k => page.matches(k))
+                visible: shown.length > 0
+                title: modelData.title
+                Repeater {
+                    model: sec.shown
+                    AdvRow {
+                        required property string modelData
+                        k: modelData
+                    }
+                }
+            }
+        }
+
+        // ── the bar widgets' options ──
+        SetSection {
+            id: widgetsSec
+            readonly property var shown: Settings.barMods.filter(m => {
+                const q = page.query.trim().toLowerCase();
+                if (page.changedOnly && !Settings.optsChanged(m.id))
+                    return false;
+                return q === "" || m.label.toLowerCase().includes(q) || m.id.includes(q) || Settings.modOptions(m.id).some(o => o.label.toLowerCase().includes(q) || o.key.toLowerCase().includes(q));
+            })
+            visible: shown.length > 0
+            title: "Bar widgets"
+            caption: "Each widget's own options (also in Edit desktop: pick it, Options)"
+            Repeater {
+                model: widgetsSec.shown
+                SetRow {
+                    required property var modelData
+                    label: modelData.label + (Settings.onBar(modelData.id) ? "" : "  ·  not on the bar")
+                    description: modelData.desc
+                    stacked: true
+                    ModOptions {
+                        width: parent.width
+                        modId: modelData.id
+                    }
+                }
+            }
+        }
+        Text {
+            visible: page.allKeys.every(k => !page.matches(k)) && widgetsSec.shown.length === 0
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            text: page.changedOnly && page.query.trim() === "" ? "Nothing's changed: everything is how it came" : "No setting like that"
+            color: Theme.text
+            opacity: 0.5
+            font.family: Theme.font
+            font.pixelSize: 13
+        }
+    }
+  '';
   services.hyprpolkitagent.enable = true;
 
   # ── UWSM session environment ──
@@ -30076,6 +33492,9 @@ in
       -- Shift + Print: the capture card: area, window, screen, a delay, the colour picker.
       hl.bind("Print", hl.dsp.exec_cmd("quickshell ipc call overlay shot region || uwsm app -- hyprshot -m region --output-folder ~/Pictures/Screenshots"))
       hl.bind("SHIFT + Print", hl.dsp.exec_cmd("quickshell ipc call overlay toggle capture"))
+      -- Super + Shift + R: record the screen (gpu-screen-recorder, through the shell:
+      -- Recording.qml; how: the Recorder widget's options); again to stop and save.
+      hl.bind("SUPER + SHIFT + R", hl.dsp.exec_cmd("quickshell ipc call recorder toggle"))
       -- Volume, microphone and brightness keys: the shell makes the change and shows it
       -- (Quickshell's Osd.qml: the pill near the bottom of the screen). Hold to keep
       -- going; they work on the lock screen too. If the shell isn't running they still
@@ -30322,6 +33741,9 @@ in
       --                   steps on (Shift: back), letting go of Alt goes there
       hl.bind("SUPER + TAB", hl.dsp.exec_cmd("quickshell ipc call overlay toggle launcher"))
       hl.bind("SUPER + C", hl.dsp.exec_cmd("quickshell ipc call overlay toggle clipboard"))
+      -- the bar's Quick settings and Notes popups (when they're on the bar)
+      hl.bind("SUPER + A", hl.dsp.exec_cmd("quickshell ipc call bar toggle quick"))
+      hl.bind("SUPER + N", hl.dsp.exec_cmd("quickshell ipc call bar toggle notes"))
       hl.bind("SUPER + grave", hl.dsp.exec_cmd("quickshell ipc call overlay toggle overview"))
       hl.bind("SUPER + slash", hl.dsp.exec_cmd("quickshell ipc call overlay toggle keys"))
       hl.bind("ALT + TAB", hl.dsp.exec_cmd("quickshell ipc call overlay step 1"))
