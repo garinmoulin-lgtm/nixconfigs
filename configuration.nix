@@ -2019,7 +2019,7 @@ in
     layout = "us";
     variant = "";
   };
-
+  
   # Enable CUPS to print documents.
   services.printing.enable = true;
   # =========================================================================
@@ -2194,6 +2194,7 @@ in
       buildInputs = (old.buildInputs or [ ]) ++ [ oniguruma ];
     }))
     wget
+    claude-code
     cmake
     protontricks
     winetricks
