@@ -966,6 +966,61 @@ let
     AWWW_TRANSITION_FPS = "240"; # frames per second; your monitor's refresh rate
   };
 
+  # Hyprland's animations, in one place: the Hyprland config sets them from this, and
+  # the shell's HyprLook.qml uses it too, to scale them by Animation speed when
+  # "Windows follow the shell" is on (Settings → Animations). The curves (calm, sharp,
+  # linear) are defined in the Hyprland config. speed is in tenths of a second
+  # (2 = 200 ms). Whether speed changes a spring isn't documented; these follow
+  # Hyprland's own default config, which gives its spring leaves a speed too.
+  hyprAnims = [
+    # opening and moving: the spring, so windows move like objects with weight
+    {
+      leaf = "windows";
+      speed = 4.8;
+      spring = "calm";
+      style = "popin 90%";
+    }
+    # closing: quicker, on a plain ease-out; a window that's leaving shouldn't hold your eye
+    {
+      leaf = "windowsOut";
+      speed = 1.6;
+      bezier = "sharp";
+      style = "popin 90%";
+    }
+    {
+      leaf = "border";
+      speed = 3;
+      bezier = "linear";
+    }
+    {
+      leaf = "fade";
+      speed = 2;
+      bezier = "sharp";
+    }
+    # slidevert: workspaces slide up and down (the next one comes up from below), to
+    # match Super + Shift + Up / Down and the workspaces dock. 300 ms on the ease-out:
+    # long enough to see where you went, short enough not to wait for.
+    {
+      leaf = "workspaces";
+      speed = 3;
+      bezier = "sharp";
+      style = "slidevert";
+    }
+    {
+      leaf = "layers";
+      speed = 1.6;
+      bezier = "sharp";
+    }
+  ];
+  # those as Lua, one hl.animation call each (toJSON quotes strings and numbers the way Lua reads them)
+  hyprAnimsLua = lib.concatMapStringsSep "\n" (
+    a:
+    "hl.animation({ leaf = ${builtins.toJSON a.leaf}, enabled = true, speed = ${builtins.toJSON a.speed}, "
+    + (if a ? spring then "spring = ${builtins.toJSON a.spring}" else "bezier = ${builtins.toJSON a.bezier}")
+    + lib.optionalString (a ? style) ", style = ${builtins.toJSON a.style}"
+    + " })"
+  ) hyprAnims;
+
   # The Hyprland colors from a theme: the window borders. Read from "hyprland.lua" in
   # each theme's folder (mkThemeDir), and the default theme's are written into the
   # Hyprland config for when that file is missing.
@@ -1803,6 +1858,10 @@ in
     import Quickshell.Hyprland
 
     ShellRoot {
+        // Hyprland's windows following the shell's roundness and animation speed, when
+        // that's on (Settings → Animations; HyprLook.qml)
+        HyprLook {}
+
         // ── Fading out of the session ──
         // Log out, Restart and Power off: black spreads out from the middle of every
         // screen (CenterFade.qml), above everything, then the command runs. (Fading in at
@@ -2696,12 +2755,13 @@ in
                             property: "scale"
                             to: toastList.popFrom
                             duration: toastList.outTime
+                            easing.type: Easing.InCubic     // in step with the slide out
                         }
                     }
                     displaced: Transition {
                         NumberAnimation {
                             property: "y"
-                            duration: 260
+                            duration: Settings.ms(260)
                             easing.type: Easing.OutCubic
                         }
                     }
@@ -3428,6 +3488,7 @@ in
                                     Behavior on color {
                                         ColorAnimation {
                                             duration: Settings.ms(160)
+                                            easing.type: Easing.OutCubic
                                         }
                                     }
                                     Text {
@@ -3926,7 +3987,8 @@ in
 
                                     Behavior on opacity {
                                         NumberAnimation {
-                                            duration: 150
+                                            duration: Settings.ms(150)
+                                            easing.type: Easing.OutCubic
                                         }
                                     }
 
@@ -4384,12 +4446,13 @@ in
 
                                                     Behavior on color {
                                                         ColorAnimation {
-                                                            duration: 120
+                                                            duration: Settings.ms(120)
+                                                            easing.type: Easing.OutCubic
                                                         }
                                                     }
                                                     Behavior on scale {
                                                         NumberAnimation {
-                                                            duration: 120
+                                                            duration: Settings.ms(120)
                                                             easing.type: Easing.OutCubic
                                                         }
                                                     }
@@ -4427,12 +4490,13 @@ in
                                                 scale: dlTabMouse.pressed ? 0.85 : 1
                                                 Behavior on color {
                                                     ColorAnimation {
-                                                        duration: 120
+                                                        duration: Settings.ms(120)
+                                                        easing.type: Easing.OutCubic
                                                     }
                                                 }
                                                 Behavior on scale {
                                                     NumberAnimation {
-                                                        duration: 120
+                                                        duration: Settings.ms(120)
                                                         easing.type: Easing.OutCubic
                                                     }
                                                 }
@@ -4630,12 +4694,13 @@ in
                                                 scale: dlGoMouse.pressed && ready ? 0.9 : 1
                                                 Behavior on color {
                                                     ColorAnimation {
-                                                        duration: 120
+                                                        duration: Settings.ms(120)
+                                                        easing.type: Easing.OutCubic
                                                     }
                                                 }
                                                 Behavior on scale {
                                                     NumberAnimation {
-                                                        duration: 120
+                                                        duration: Settings.ms(120)
                                                         easing.type: Easing.OutCubic
                                                     }
                                                 }
@@ -4731,7 +4796,8 @@ in
                                                         color: dlRowHover.hovered ? Theme.pill : "transparent"
                                                         Behavior on color {
                                                             ColorAnimation {
-                                                                duration: 120
+                                                                duration: Settings.ms(120)
+                                                                easing.type: Easing.OutCubic
                                                             }
                                                         }
                                                     }
@@ -4797,7 +4863,8 @@ in
                                                                 width: parent.width * (dlRow.d.step === "Downloading" && dlRow.d.total > 0 ? Math.min(1, dlRow.d.got / dlRow.d.total) : dlRow.d.step === "Starting" ? 0 : 1)
                                                                 Behavior on width {
                                                                     NumberAnimation {
-                                                                        duration: 250
+                                                                        duration: Settings.ms(250)
+                                                                        easing.type: Easing.OutCubic
                                                                     }
                                                                 }
                                                             }
@@ -5178,7 +5245,8 @@ in
                                                 opacity: songBar.size < 1 ? (songBar.active ? 1 : 0.4) : 0
                                                 Behavior on opacity {
                                                     NumberAnimation {
-                                                        duration: 200
+                                                        duration: Settings.ms(200)
+                                                        easing.type: Easing.OutCubic
                                                     }
                                                 }
                                             }
@@ -5224,12 +5292,13 @@ in
 
                                             Behavior on color {
                                                 ColorAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
+                                                    easing.type: Easing.OutCubic
                                                 }
                                             }
                                             Behavior on scale {
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
@@ -5406,12 +5475,13 @@ in
 
                                                             Behavior on color {
                                                                 ColorAnimation {
-                                                                    duration: 120
+                                                                    duration: Settings.ms(120)
+                                                                    easing.type: Easing.OutCubic
                                                                 }
                                                             }
                                                             Behavior on scale {
                                                                 NumberAnimation {
-                                                                    duration: 120
+                                                                    duration: Settings.ms(120)
                                                                     easing.type: Easing.OutCubic
                                                                 }
                                                             }
@@ -5491,7 +5561,8 @@ in
                                                 opacity: groupBar.size < 1 ? (groupBar.active ? 1 : 0.4) : 0
                                                 Behavior on opacity {
                                                     NumberAnimation {
-                                                        duration: 200
+                                                        duration: Settings.ms(200)
+                                                        easing.type: Easing.OutCubic
                                                     }
                                                 }
                                             }
@@ -5507,12 +5578,13 @@ in
                                             scale: groupMouse.pressed ? 0.95 : 1
                                             Behavior on color {
                                                 ColorAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
+                                                    easing.type: Easing.OutCubic
                                                 }
                                             }
                                             Behavior on scale {
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
@@ -5770,7 +5842,8 @@ in
                                                 opacity: queueBar.size < 1 ? (queueBar.active ? 1 : 0.4) : 0
                                                 Behavior on opacity {
                                                     NumberAnimation {
-                                                        duration: 200
+                                                        duration: Settings.ms(200)
+                                                        easing.type: Easing.OutCubic
                                                     }
                                                 }
                                             }
@@ -5818,7 +5891,7 @@ in
                                                 Behavior on y {
                                                     enabled: !entry.dragged && !queueList.settling
                                                     NumberAnimation {
-                                                        duration: 150
+                                                        duration: Settings.ms(150)
                                                         easing.type: Easing.OutCubic
                                                     }
                                                 }
@@ -5826,12 +5899,13 @@ in
 
                                             Behavior on color {
                                                 ColorAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
+                                                    easing.type: Easing.OutCubic
                                                 }
                                             }
                                             Behavior on scale {
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
@@ -5997,13 +6071,13 @@ in
                                             Behavior on y {
                                                 enabled: queueList.dropping
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
                                             Behavior on scale {
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
@@ -6227,12 +6301,13 @@ in
 
                                         Behavior on color {
                                             ColorAnimation {
-                                                duration: 120
+                                                duration: Settings.ms(120)
+                                                easing.type: Easing.OutCubic
                                             }
                                         }
                                         Behavior on scale {
                                             NumberAnimation {
-                                                duration: 120
+                                                duration: Settings.ms(120)
                                                 easing.type: Easing.OutCubic
                                             }
                                         }
@@ -6296,7 +6371,8 @@ in
 
                                         Behavior on border.color {
                                             ColorAnimation {
-                                                duration: 200
+                                                duration: Settings.ms(200)
+                                                easing.type: Easing.OutCubic
                                             }
                                         }
 
@@ -6455,12 +6531,13 @@ in
 
                                             Behavior on color {
                                                 ColorAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
+                                                    easing.type: Easing.OutCubic
                                                 }
                                             }
                                             Behavior on scale {
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
@@ -6519,12 +6596,13 @@ in
 
                                             Behavior on color {
                                                 ColorAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
+                                                    easing.type: Easing.OutCubic
                                                 }
                                             }
                                             Behavior on scale {
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
@@ -6929,14 +7007,15 @@ in
                                                 NumberAnimation on opacity {
                                                     from: 0
                                                     to: 1
-                                                    duration: 200
+                                                    duration: Settings.ms(200)
                                                 }
                                                 color: headerMouse.containsMouse || expanded ? Theme.pill : "transparent"
                                                 clip: true
 
                                                 Behavior on color {
                                                     ColorAnimation {
-                                                        duration: 120
+                                                        duration: Settings.ms(120)
+                                                        easing.type: Easing.OutCubic
                                                     }
                                                 }
 
@@ -6949,7 +7028,7 @@ in
 
                                                     Behavior on scale {
                                                         NumberAnimation {
-                                                            duration: 120
+                                                            duration: Settings.ms(120)
                                                             easing.type: Easing.OutCubic
                                                         }
                                                     }
@@ -7003,7 +7082,7 @@ in
 
                                                     Behavior on height {
                                                         NumberAnimation {
-                                                            duration: 500
+                                                            duration: Settings.ms(500)
                                                             easing.type: Easing.OutCubic
                                                         }
                                                     }
@@ -7076,12 +7155,13 @@ in
 
                                                             Behavior on color {
                                                                 ColorAnimation {
-                                                                    duration: 120
+                                                                    duration: Settings.ms(120)
+                                                                    easing.type: Easing.OutCubic
                                                                 }
                                                             }
                                                             Behavior on scale {
                                                                 NumberAnimation {
-                                                                    duration: 120
+                                                                    duration: Settings.ms(120)
                                                                     easing.type: Easing.OutCubic
                                                                 }
                                                             }
@@ -7247,12 +7327,13 @@ in
 
                                         Behavior on opacity {
                                             NumberAnimation {
-                                                duration: 150
+                                                duration: Settings.ms(150)
+                                                easing.type: Easing.OutCubic
                                             }
                                         }
                                         Behavior on scale {
                                             NumberAnimation {
-                                                duration: 120
+                                                duration: Settings.ms(120)
                                                 easing.type: Easing.OutCubic
                                             }
                                         }
@@ -7528,12 +7609,13 @@ in
 
                                             Behavior on color {
                                                 ColorAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
+                                                    easing.type: Easing.OutCubic
                                                 }
                                             }
                                             Behavior on scale {
                                                 NumberAnimation {
-                                                    duration: 120
+                                                    duration: Settings.ms(120)
                                                     easing.type: Easing.OutCubic
                                                 }
                                             }
@@ -7594,7 +7676,7 @@ in
                                                         color: partRow.modelData.color
                                                         Behavior on width {
                                                             NumberAnimation {
-                                                                duration: 400
+                                                                duration: Settings.ms(400)
                                                                 easing.type: Easing.OutCubic
                                                             }
                                                         }
@@ -7757,12 +7839,13 @@ in
 
                                         Behavior on color {
                                             ColorAnimation {
-                                                duration: 120
+                                                duration: Settings.ms(120)
+                                                easing.type: Easing.OutCubic
                                             }
                                         }
                                         Behavior on scale {
                                             NumberAnimation {
-                                                duration: 120
+                                                duration: Settings.ms(120)
                                                 easing.type: Easing.OutCubic
                                             }
                                         }
@@ -8066,7 +8149,7 @@ in
                 glassOpacity: 0.8,       // 1 = solid, 0 = clear (bar, popups, docks)
                 popupCurve: 14,          // where a widget's popup melts into the bar
                 popupCorner: 14,         // a popup's bottom corners
-                animScale: 1.0,          // popups, docks: 0.5 = twice as fast
+                animScale: 1.0,          // every animation in the shell (Settings.ms): 0.5 = twice as fast, 0 = none
                 // the workspaces dock (left edge)
                 wsDock: true,
                 wsCell: 44,              // a workspace's row
@@ -8189,6 +8272,7 @@ in
                 toastAnim: "slide",      // notifications
                 overlayAnim: "slide",    // the launcher, clipboard, overview... (OverlayWindow.qml)
                 editZoom: true,          // Edit desktop zooms out onto the blurred wallpaper
+                hyprFollow: false,       // Hyprland's windows: corners as round as radius, animations at animScale (HyprLook.qml)
                 scrollSpeed: 2.0         // the mouse wheel in the shell's lists and pages (FastWheel.qml); 1 = Qt's own
             })
 
@@ -8701,6 +8785,7 @@ in
                 property string toastAnim: root.defaults.toastAnim
                 property string overlayAnim: root.defaults.overlayAnim
                 property bool editZoom: root.defaults.editZoom
+                property bool hyprFollow: root.defaults.hyprFollow
             }
         }
         Timer {
@@ -8999,7 +9084,8 @@ in
 
                             Behavior on color {
                                 ColorAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
 
@@ -9011,7 +9097,8 @@ in
 
                                 Behavior on scale {
                                     NumberAnimation {
-                                        duration: 120
+                                        duration: Settings.ms(120)
+                                        easing.type: Easing.OutCubic
                                     }
                                 }
 
@@ -9167,13 +9254,16 @@ in
                         color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
                         border.width: 1.5
                         border.color: Theme.accent
+                        // the fades follow Animation speed; the hold in between doesn't,
+                        // so at speed 0 the highlight still stays long enough to find
                         SequentialAnimation {
                             id: flashAnim
                             NumberAnimation {
                                 target: flash
                                 property: "opacity"
                                 to: 1
-                                duration: 120
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                             PauseAnimation {
                                 duration: 900
@@ -9182,7 +9272,8 @@ in
                                 target: flash
                                 property: "opacity"
                                 to: 0
-                                duration: 700
+                                duration: Settings.ms(700)
+                                easing.type: Easing.InOutSine
                             }
                         }
                     }
@@ -9463,7 +9554,8 @@ in
 
         Behavior on opacity {
             NumberAnimation {
-                duration: 150
+                duration: Settings.ms(150)
+                easing.type: Easing.OutCubic
             }
         }
 
@@ -9538,7 +9630,8 @@ in
 
             Behavior on color {
                 ColorAnimation {
-                    duration: 150
+                    duration: Settings.ms(150)
+                    easing.type: Easing.OutCubic
                 }
             }
 
@@ -9553,13 +9646,14 @@ in
 
                 Behavior on x {
                     NumberAnimation {
-                        duration: 180
+                        duration: Settings.ms(180)
                         easing.type: Easing.OutCubic
                     }
                 }
                 Behavior on scale {
                     NumberAnimation {
-                        duration: 120
+                        duration: Settings.ms(120)
+                        easing.type: Easing.OutCubic
                     }
                 }
             }
@@ -9698,12 +9792,13 @@ in
 
         Behavior on color {
             ColorAnimation {
-                duration: 120
+                duration: Settings.ms(120)
+                easing.type: Easing.OutCubic
             }
         }
         Behavior on scale {
             NumberAnimation {
-                duration: 120
+                duration: Settings.ms(120)
                 easing.type: Easing.OutCubic
             }
         }
@@ -9856,7 +9951,7 @@ in
 
                                 Behavior on scale {
                                     NumberAnimation {
-                                        duration: 120
+                                        duration: Settings.ms(120)
                                         easing.type: Easing.OutCubic
                                     }
                                 }
@@ -10067,7 +10162,8 @@ in
                             scale: swatchMouse.pressed ? 0.85 : swatchMouse.containsMouse ? 1.1 : 1
                             Behavior on scale {
                                 NumberAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                             MouseArea {
@@ -12122,7 +12218,8 @@ in
                     NumberAnimation on opacity {
                         from: 0
                         to: 1
-                        duration: 200
+                        duration: Settings.ms(200)
+                        easing.type: Easing.OutCubic
                     }
 
                     Rectangle {
@@ -12146,7 +12243,8 @@ in
                             color: btHeaderMouse.containsMouse || btRow.expanded ? Theme.pill : "transparent"
                             Behavior on color {
                                 ColorAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                         }
@@ -12208,7 +12306,7 @@ in
 
                         Behavior on height {
                             NumberAnimation {
-                                duration: 300
+                                duration: Settings.ms(300)
                                 easing.type: Easing.OutCubic
                             }
                         }
@@ -13164,7 +13262,8 @@ in
                     border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, on ? 0.9 : 0.3)
                     Behavior on color {
                         ColorAnimation {
-                            duration: 90
+                            duration: Settings.ms(90)
+                            easing.type: Easing.OutCubic
                         }
                     }
                 }
@@ -13181,12 +13280,14 @@ in
                 color: Theme.accent
                 Behavior on x {
                     NumberAnimation {
-                        duration: 80
+                        duration: Settings.ms(80)
+                        easing.type: Easing.OutCubic
                     }
                 }
                 Behavior on y {
                     NumberAnimation {
-                        duration: 80
+                        duration: Settings.ms(80)
+                        easing.type: Easing.OutCubic
                     }
                 }
             }
@@ -13354,7 +13455,8 @@ in
             opacity: mouse.containsMouse && item.clickable ? 1 : 0
             Behavior on opacity {
                 NumberAnimation {
-                    duration: 120
+                    duration: Settings.ms(120)
+                    easing.type: Easing.OutCubic
                 }
             }
         }
@@ -13368,7 +13470,8 @@ in
             scale: mouse.pressed && item.clickable ? 0.88 : 1
             Behavior on scale {
                 NumberAnimation {
-                    duration: 120
+                    duration: Settings.ms(120)
+                    easing.type: Easing.OutCubic
                 }
             }
 
@@ -13715,13 +13818,13 @@ in
                     color: on ? Theme.accent : used ? Theme.text : Theme.pillIcon
                     Behavior on width {
                         NumberAnimation {
-                            duration: 160
+                            duration: Settings.ms(160)
                             easing.type: Easing.OutCubic
                         }
                     }
                     Behavior on height {
                         NumberAnimation {
-                            duration: 160
+                            duration: Settings.ms(160)
                             easing.type: Easing.OutCubic
                         }
                     }
@@ -14218,7 +14321,8 @@ in
                 font.variableAxes: Theme.iconAxes
                 Behavior on rotation {
                     NumberAnimation {
-                        duration: 150
+                        duration: Settings.ms(150)
+                        easing.type: Easing.OutCubic
                     }
                 }
             }
@@ -14324,7 +14428,8 @@ in
 
         Behavior on border.color {
             ColorAnimation {
-                duration: 120
+                duration: Settings.ms(120)
+                easing.type: Easing.OutCubic
             }
         }
 
@@ -16568,7 +16673,7 @@ in
                         clip: true
                         Behavior on height {
                             NumberAnimation {
-                                duration: 250
+                                duration: Settings.ms(250)
                                 easing.type: Easing.OutCubic
                             }
                         }
@@ -16881,7 +16986,8 @@ in
                 border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7)
                 Behavior on color {
                     ColorAnimation {
-                        duration: 120
+                        duration: Settings.ms(120)
+                        easing.type: Easing.OutCubic
                     }
                 }
                 // the panel where it'd go
@@ -17783,7 +17889,8 @@ in
                                         border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.6)
                                         Behavior on color {
                                             ColorAnimation {
-                                                duration: 100
+                                                duration: Settings.ms(120)
+                                                easing.type: Easing.OutCubic
                                             }
                                         }
                                         Column {
@@ -18395,6 +18502,7 @@ in
             {"page": "animations", "sub": "", "section": "Effects", "label": "Dock magnify", "desc": "Icons swell under the mouse", "kind": "row", "keys": "animation animations motion slide fade pop none speed zoom magnify scroll"},
             {"page": "animations", "sub": "", "section": "Effects", "label": "Scroll speed", "desc": "Mouse wheel, in lists and pages", "kind": "row", "keys": "animation animations motion slide fade pop none speed zoom magnify scroll"},
             {"page": "animations", "sub": "", "section": "Windows and workspaces", "label": "Windows and workspaces", "desc": "Hyprland's own, not the shell's", "kind": "section", "keys": "animation animations motion slide fade pop none speed hyprmod hyprland"},
+            {"page": "animations", "sub": "", "section": "Windows and workspaces", "label": "Windows follow the shell", "desc": "Window corners as round as the shell's; windows and workspaces move at the Speed above", "kind": "row", "keys": "animation animations motion speed corners rounding radius windows workspaces hyprland follow match"},
             {"page": "animations", "sub": "", "section": "Windows and workspaces", "label": "Windows, workspaces, fades", "desc": "Set them in HyprMod", "kind": "row", "keys": "animation animations motion slide fade pop none speed hyprmod hyprland"},
             {"page": "bar", "sub": "", "section": "Widgets", "label": "Widgets", "desc": "", "kind": "section", "keys": ""},
             {"page": "bar", "sub": "", "section": "Style", "label": "Style", "desc": "", "kind": "section", "keys": "smooth floating pill"},
@@ -19494,6 +19602,92 @@ in
     }
   '';
 
+  xdg.configFile."quickshell/HyprLook.qml".text = ''
+    import QtQuick
+    import Quickshell
+    import Quickshell.Io
+
+    // "Windows follow the shell" (Settings → Animations → Windows and workspaces):
+    // Hyprland's window corners take the shell's Roundness, and its animations
+    // (windows, workspaces, fades) the shell's Animation speed, 0 turning them off. So
+    // windows and the shell look and move alike, and one slider speeds up or slows
+    // down everything. Off by default.
+    // It writes ~/.local/state/quickshell/hyprlook.lua and has Hyprland run the same
+    // text right away (hyprctl eval); the Hyprland config runs the file again at every
+    // start and reload. Turned off: the file is emptied and Hyprland rereads its
+    // config, which puts back home.nix's values.
+    Scope {
+        id: look
+
+        readonly property string path: Quickshell.env("HOME") + "/.local/state/quickshell/hyprlook.lua"
+        // Hyprland's animations as home.nix sets them (hyprAnims there): the speeds get scaled
+        readonly property var anims: ${builtins.toJSON hyprAnims}
+
+        // what it's made from. A change rewrites it a moment later, so dragging a
+        // slider doesn't make Hyprland redo it for every step.
+        readonly property bool on: Settings.v.hyprFollow
+        readonly property real scale: Settings.v.animScale
+        readonly property int radius: Settings.v.radius
+        onOnChanged: soon.restart()
+        onScaleChanged: if (on)
+            soon.restart()
+        onRadiusChanged: if (on)
+            soon.restart()
+        Component.onCompleted: soon.restart()
+
+        // the Lua for it ("" when off)
+        function lua() {
+            if (!on)
+                return "";
+            const q = s => JSON.stringify(s);      // a Lua string, quoted
+            const lines = ["-- written by the shell (HyprLook.qml): Settings → Animations → Windows follow the shell", "hl.config({ decoration = { rounding = " + radius + " }, animations = { enabled = " + (scale > 0) + " } })"];
+            if (scale > 0) {
+                for (const a of anims)
+                    lines.push("hl.animation({ leaf = " + q(a.leaf) + ", enabled = true, speed = " + Number((a.speed * scale).toFixed(3)) + ", " + (a.spring ? "spring = " + q(a.spring) : "bezier = " + q(a.bezier)) + (a.style ? ", style = " + q(a.style) : "") + " })");
+            }
+            return lines.join("\n") + "\n";
+        }
+
+        Timer {
+            id: soon
+            interval: 300
+            onTriggered: {
+                const t = look.lua();
+                if (t === file.current)
+                    return;     // already so (starting up with it off, say): nothing to do
+                file.pending = t;
+                file.setText(t);
+            }
+        }
+        FileView {
+            id: file
+            path: look.path
+            blockLoading: true
+            printErrors: false          // no file yet: it's never been on
+            property string current: "" // what the file has
+            property string pending: "" // what's being written
+            onLoaded: current = text()
+            onLoadFailed: current = ""
+            // Written: Hyprland takes it now. On: it runs the same text (so this doesn't
+            // wait on the file being read back). Off: it rereads its whole config.
+            onSaved: {
+                current = pending;
+                apply.command = pending !== "" ? ["hyprctl", "eval", pending] : ["hyprctl", "reload", "config-only"];
+                apply.running = true;
+            }
+            onSaveFailed: console.warn("hyprlook: couldn't write", look.path)
+        }
+        Process {
+            id: apply
+            // hyprctl says "ok", or what went wrong
+            stdout: StdioCollector {
+                onStreamFinished: if (text.trim() !== "" && text.trim() !== "ok")
+                    console.warn("hyprlook:", text.trim())
+            }
+        }
+    }
+  '';
+
   xdg.configFile."quickshell/Widget.qml".text = ''
     // A bar button that opens its own popup underneath it.
     // The popup hangs off the bottom of the bar and curves into it, like it's
@@ -19675,7 +19869,7 @@ in
 
             scale: mouse.containsMouse ? 0.85 : 1
             Behavior on scale {
-                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: Settings.ms(150); easing.type: Easing.OutCubic }
             }
         }
 
@@ -20576,12 +20770,13 @@ in
                     scale: wdMouse.pressed ? 0.9 : 1
                     Behavior on color {
                         ColorAnimation {
-                            duration: 120
+                            duration: Settings.ms(120)
+                            easing.type: Easing.OutCubic
                         }
                     }
                     Behavior on scale {
                         NumberAnimation {
-                            duration: 120
+                            duration: Settings.ms(120)
                             easing.type: Easing.OutCubic
                         }
                     }
@@ -20622,7 +20817,8 @@ in
                     color: on ? Theme.accent : mdMouse.containsMouse ? Theme.pill : "transparent"
                     Behavior on color {
                         ColorAnimation {
-                            duration: 120
+                            duration: Settings.ms(120)
+                            easing.type: Easing.OutCubic
                         }
                     }
                     Text {
@@ -20720,7 +20916,8 @@ in
                         color: dd.on ? Theme.accent : ddMouse.containsMouse ? Theme.pill : "transparent"
                         Behavior on color {
                             ColorAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                     }
@@ -20969,7 +21166,7 @@ in
                     Behavior on x {
                         NumberAnimation {
                             id: mainSlide
-                            duration: 320
+                            duration: Settings.ms(320)
                             easing.type: Easing.BezierSpline
                             easing.bezierCurve: calPages.curve
                         }
@@ -21059,7 +21256,8 @@ in
                                 border.color: Theme.accent
                                 Behavior on color {
                                     ColorAnimation {
-                                        duration: 120
+                                        duration: Settings.ms(120)
+                                        easing.type: Easing.OutCubic
                                     }
                                 }
                             }
@@ -21148,7 +21346,8 @@ in
                             color: evMouse.containsMouse ? Theme.pill : "transparent"
                             Behavior on color {
                                 ColorAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                             // hover the row for its remove button (the button is inside, so
@@ -21344,17 +21543,19 @@ in
                             scale: halfMouse.pressed ? 0.9 : 1
                             Behavior on color {
                                 ColorAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                             Behavior on opacity {
                                 NumberAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                             Behavior on scale {
                                 NumberAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
                                     easing.type: Easing.OutCubic
                                 }
                             }
@@ -21394,7 +21595,8 @@ in
                         border.color: repeatPick.repeat !== "" ? Theme.accent : Theme.pill
                         Behavior on color {
                             ColorAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                         Text {
@@ -21450,7 +21652,7 @@ in
                     Behavior on x {
                         NumberAnimation {
                             id: repeatSlide
-                            duration: 320
+                            duration: Settings.ms(320)
                             easing.type: Easing.BezierSpline
                             easing.bezierCurve: calPages.curve
                         }
@@ -21471,7 +21673,7 @@ in
                     Behavior on x {
                         NumberAnimation {
                             id: allSlide
-                            duration: 320
+                            duration: Settings.ms(320)
                             easing.type: Easing.BezierSpline
                             easing.bezierCurve: calPages.curve
                         }
@@ -21561,7 +21763,8 @@ in
                             color: aeMouse.containsMouse ? Theme.pill : "transparent"
                             Behavior on color {
                                 ColorAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                             MouseArea {
@@ -21662,7 +21865,7 @@ in
                     Behavior on x {
                         NumberAnimation {
                             id: remMainSlide
-                            duration: 320
+                            duration: Settings.ms(320)
                             easing.type: Easing.BezierSpline
                             easing.bezierCurve: calPages.curve
                         }
@@ -21694,7 +21897,8 @@ in
                             color: remMouse.containsMouse ? Theme.pill : "transparent"
                             Behavior on color {
                                 ColorAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                             MouseArea {
@@ -21717,7 +21921,8 @@ in
                                     opacity: rem.dueToday || rem.doneToday ? 1 : 0.4
                                     Behavior on color {
                                         ColorAnimation {
-                                            duration: 120
+                                            duration: Settings.ms(120)
+                                            easing.type: Easing.OutCubic
                                         }
                                     }
                                     Text {
@@ -21911,7 +22116,8 @@ in
                         border.color: remPick.repeat !== "" ? Theme.accent : Theme.pill
                         Behavior on color {
                             ColorAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                         Text {
@@ -21966,7 +22172,7 @@ in
                     Behavior on x {
                         NumberAnimation {
                             id: remRepeatSlide
-                            duration: 320
+                            duration: Settings.ms(320)
                             easing.type: Easing.BezierSpline
                             easing.bezierCurve: calPages.curve
                         }
@@ -22459,7 +22665,7 @@ in
                         scale: tileMouse.pressed ? 0.94 : tileMouse.containsMouse ? 1.03 : 1
                         Behavior on scale {
                             NumberAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
                                 easing.type: Easing.OutCubic
                             }
                         }
@@ -22475,7 +22681,8 @@ in
                             opacity: status === Image.Ready ? 1 : 0
                             Behavior on opacity {
                                 NumberAnimation {
-                                    duration: 180
+                                    duration: Settings.ms(180)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                         }
@@ -22940,7 +23147,7 @@ in
         Behavior on magAmount {
             // in step with the dock getting wider (DockPanel.qml: the same time and curve)
             NumberAnimation {
-                duration: 260
+                duration: Settings.ms(260)
                 easing.type: Easing.BezierSpline
                 easing.bezierCurve: panel.openCurve.concat([1, 1])
             }
@@ -23213,7 +23420,8 @@ in
                                     border.color: Theme.accent
                                     Behavior on color {
                                         ColorAnimation {
-                                            duration: 120
+                                            duration: Settings.ms(120)
+                                            easing.type: Easing.OutCubic
                                         }
                                     }
 
@@ -23631,7 +23839,7 @@ in
                                     Behavior on x {
                                         enabled: !app.dragged && dock.dragFrom >= 0
                                         NumberAnimation {
-                                            duration: 150
+                                            duration: Settings.ms(150)
                                             easing.type: Easing.OutCubic
                                         }
                                     }
@@ -23673,7 +23881,8 @@ in
                                     opacity: slot.picked ? 1 : 0
                                     Behavior on opacity {
                                         NumberAnimation {
-                                            duration: 120
+                                            duration: Settings.ms(120)
+                                            easing.type: Easing.OutCubic
                                         }
                                     }
                                 }
@@ -23694,13 +23903,14 @@ in
                                         scale: appMouse.pressed ? 0.9 : appMouse.containsMouse && !dock.magnify ? 1.12 : 1
                                         Behavior on scale {
                                             NumberAnimation {
-                                                duration: 120
+                                                duration: Settings.ms(120)
                                                 easing.type: Easing.OutCubic
                                             }
                                         }
                                         Behavior on opacity {
                                             NumberAnimation {
-                                                duration: 120
+                                                duration: Settings.ms(120)
+                                                easing.type: Easing.OutCubic
                                             }
                                         }
                                     }
@@ -23718,7 +23928,7 @@ in
                                     opacity: app.active ? 1 : 0.5
                                     Behavior on width {
                                         NumberAnimation {
-                                            duration: 120
+                                            duration: Settings.ms(120)
                                             easing.type: Easing.OutCubic
                                         }
                                     }
@@ -23874,7 +24084,7 @@ in
                             scale: (trayMouse.pressed ? 0.85 : 1) * dock.magScale(trayBtn.magD)
                             Behavior on scale {
                                 NumberAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
                                     easing.type: Easing.OutCubic
                                 }
                             }
@@ -23987,7 +24197,7 @@ in
         Behavior on shownWidth {
             enabled: pop.open && pop.openness === 1
             NumberAnimation {
-                duration: 260
+                duration: Settings.ms(260)
                 easing.type: Easing.BezierSpline
                 easing.bezierCurve: pop.openCurve.concat([1, 1])
             }
@@ -23995,7 +24205,7 @@ in
         Behavior on shownHeight {
             enabled: pop.open && pop.openness === 1
             NumberAnimation {
-                duration: 260
+                duration: Settings.ms(260)
                 easing.type: Easing.BezierSpline
                 easing.bezierCurve: pop.openCurve.concat([1, 1])
             }
@@ -24254,7 +24464,7 @@ in
         Behavior on shownWidth {
             enabled: pop.open && pop.openness === 1
             NumberAnimation {
-                duration: 260
+                duration: Settings.ms(260)
                 easing.type: Easing.BezierSpline
                 easing.bezierCurve: pop.openCurve.concat([1, 1])
             }
@@ -24262,7 +24472,7 @@ in
         Behavior on shownHeight {
             enabled: pop.open && pop.openness === 1
             NumberAnimation {
-                duration: 260
+                duration: Settings.ms(260)
                 easing.type: Easing.BezierSpline
                 easing.bezierCurve: pop.openCurve.concat([1, 1])
             }
@@ -24882,7 +25092,8 @@ in
                     color: pinMouse.containsMouse ? Theme.pill : "transparent"
                     Behavior on color {
                         ColorAnimation {
-                            duration: 120
+                            duration: Settings.ms(120)
+                            easing.type: Easing.OutCubic
                         }
                     }
                     MouseArea {
@@ -24921,7 +25132,8 @@ in
                             opacity: pinMouse.containsMouse ? 1 : 0
                             Behavior on opacity {
                                 NumberAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                             IconButton {
@@ -24995,7 +25207,8 @@ in
                     color: appMouse.containsMouse ? Theme.pill : "transparent"
                     Behavior on color {
                         ColorAnimation {
-                            duration: 120
+                            duration: Settings.ms(120)
+                            easing.type: Easing.OutCubic
                         }
                     }
                     MouseArea {
@@ -25909,7 +26122,8 @@ in
                 color: tileMouse.containsMouse && tile.clickable ? Theme.pill : Qt.rgba(Theme.pill.r, Theme.pill.g, Theme.pill.b, Theme.pill.a * 0.6)
                 Behavior on color {
                     ColorAnimation {
-                        duration: 120
+                        duration: Settings.ms(120)
+                        easing.type: Easing.OutCubic
                     }
                 }
                 Column {
@@ -26120,7 +26334,8 @@ in
                         font.letterSpacing: Theme.letterSpacing
                         Behavior on color {
                             ColorAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                     }
@@ -26134,7 +26349,8 @@ in
                         font.variableAxes: Theme.iconAxes
                         Behavior on opacity {
                             NumberAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                     }
@@ -26331,7 +26547,8 @@ in
                             opacity: dayMouse.containsMouse ? 1 : 0
                             Behavior on opacity {
                                 NumberAnimation {
-                                    duration: 120
+                                    duration: Settings.ms(120)
+                                    easing.type: Easing.OutCubic
                                 }
                             }
                         }
@@ -26781,12 +26998,13 @@ in
                         scale: resultMouse.pressed ? 0.97 : 1
                         Behavior on color {
                             ColorAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                         Behavior on scale {
                             NumberAnimation {
-                                duration: 120
+                                duration: Settings.ms(120)
                                 easing.type: Easing.OutCubic
                             }
                         }
@@ -27381,12 +27599,13 @@ in
 
         Behavior on color {
             ColorAnimation {
-                duration: 120
+                duration: Settings.ms(120)
+                easing.type: Easing.OutCubic
             }
         }
         Behavior on scale {
             NumberAnimation {
-                duration: 120
+                duration: Settings.ms(120)
                 easing.type: Easing.OutCubic
             }
         }
@@ -27471,7 +27690,8 @@ in
             opacity: bar.size < 1 ? (bar.active || bar.hovered ? 1 : 0.4) : 0
             Behavior on opacity {
                 NumberAnimation {
-                    duration: 200
+                    duration: Settings.ms(200)
+                    easing.type: Easing.OutCubic
                 }
             }
         }
@@ -27508,7 +27728,7 @@ in
             font.variableAxes: Theme.iconAxes
             Behavior on scale {                           // ← new: animate it
                 NumberAnimation {
-                    duration: 120
+                    duration: Settings.ms(120)
                     easing.type: Easing.OutCubic
                 }
             }
@@ -28062,6 +28282,7 @@ in
                         Behavior on color {
                             ColorAnimation {
                                 duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
 
@@ -28137,6 +28358,7 @@ in
                         Behavior on color {
                             ColorAnimation {
                                 duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                         Text {
@@ -29585,6 +29807,7 @@ in
                         Behavior on border.color {
                             ColorAnimation {
                                 duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                     }
@@ -30003,7 +30226,8 @@ in
     // speed for all of it, or each thing its own. (They used to be spread over
     // Appearance and the docks' pages.) What Hyprland animates itself, windows opening
     // and closing, workspaces sliding, isn't the shell's: that's set in HyprMod, which
-    // the last section opens.
+    // the last section opens, or follows the Speed here with "Windows follow the
+    // shell" on (HyprLook.qml).
     Column {
         id: page
         spacing: 26
@@ -30123,6 +30347,15 @@ in
             title: "Windows and workspaces"
             caption: "Hyprland's own, not the shell's"
 
+            // HyprLook.qml does it
+            SetRow {
+                label: "Windows follow the shell"
+                description: "Window corners as round as the shell's; windows and workspaces move at the Speed above"
+                SetSwitch {
+                    checked: Settings.v.hyprFollow
+                    onToggled: on => Settings.v.hyprFollow = on
+                }
+            }
             SetRow {
                 label: "Windows, workspaces, fades"
                 description: "Opening and closing, moving, workspace slides, the blur fading in: set them in HyprMod"
@@ -30226,7 +30459,8 @@ in
                 font.variableAxes: Theme.iconAxes
                 Behavior on rotation {
                     NumberAnimation {
-                        duration: 120
+                        duration: Settings.ms(120)
+                        easing.type: Easing.OutCubic
                     }
                 }
             }
@@ -31110,7 +31344,8 @@ in
             opacity: mouse.containsMouse ? 1 : 0
             Behavior on opacity {
                 NumberAnimation {
-                    duration: 120
+                    duration: Settings.ms(120)
+                    easing.type: Easing.OutCubic
                 }
             }
         }
@@ -31830,12 +32065,13 @@ in
                         scale: tileMouse.pressed ? 0.95 : 1
                         Behavior on color {
                             ColorAnimation {
-                                duration: 140
+                                duration: Settings.ms(120)
+                                easing.type: Easing.OutCubic
                             }
                         }
                         Behavior on scale {
                             NumberAnimation {
-                                duration: 110
+                                duration: Settings.ms(120)
                                 easing.type: Easing.OutCubic
                             }
                         }
@@ -32168,7 +32404,8 @@ in
                     scale: startMouse.pressed ? 0.97 : 1
                     Behavior on scale {
                         NumberAnimation {
-                            duration: 120
+                            duration: Settings.ms(120)
+                            easing.type: Easing.OutCubic
                         }
                     }
                     Row {
@@ -32668,7 +32905,7 @@ in
             { title: "Bar", keys: ["barHeight", "moduleHeight", "spacing", "radius", "textSize", "iconSize", "barStyle", "barMargin", "floatRadius", "barCurve", "popupStyle", "popupCurve", "popupCorner", "barFullscreen", "mainScreen"] },
             { title: "Look", keys: ["glassOpacity", "shading", "neuLight", "neuSurface", "neuIntensity", "neuAuto", "neuDistance", "neuSoft", "neuPills", "surfaceBase", "surfaceTint", "pillTint", "borderWidth", "borderColor", "borderOpacity", "borderPills", "iconFill"] },
             { title: "Fonts", keys: ["uiFont", "monoFont", "appFont", "appMonoFont", "appFontSize", "termFont", "termFontSize"] },
-            { title: "Motion", keys: ["animScale", "popupAnim", "menuAnim", "toastAnim", "overlayAnim", "dockAnim", "wsAnim", "panelAnim", "editZoom", "scrollSpeed"] },
+            { title: "Motion", keys: ["animScale", "popupAnim", "menuAnim", "toastAnim", "overlayAnim", "dockAnim", "wsAnim", "panelAnim", "editZoom", "scrollSpeed", "hyprFollow"] },
             { title: "Dock", keys: ["dock", "dockStyle", "dockGap", "dockIconSize", "dockSlotPad", "dockPadding", "dockCurve", "dockCorner", "dockHideDelay", "dockPreviewDelay", "dockStayUp", "dockTray", "dockMagnify", "dockFullscreen"] },
             { title: "Workspaces dock", keys: ["wsDock", "wsStyle", "wsGap", "wsCell", "wsIconSize", "wsMaxIcons", "wsPadding", "wsCurve", "wsCorner", "wsHideDelay", "wsFullscreen"] },
             { title: "Notifications and sound", keys: ["dnd", "toastSeconds", "toastMax", "notifSounds", "uiSounds", "osd", "osdSound"] },
@@ -32724,6 +32961,7 @@ in
                 wsAnim: { l: "Workspaces dock", p: "animations", t: "choice", ch: anims },
                 panelAnim: { l: "Panels' auto-hide", p: "animations", t: "choice", ch: anims },
                 editZoom: { l: "Edit desktop zooms out", p: "animations", t: "bool" },
+                hyprFollow: { l: "Windows follow the shell", d: "Hyprland's window corners take Roundness, its animations Animation speed (0: off)", p: "animations", t: "bool" },
                 scrollSpeed: { l: "Scroll speed", d: "The mouse wheel in the shell's lists (1: Qt's own)", p: "animations", t: "number", from: 0.5, to: 5, step: 0.25, dec: 2, unit: "×" },
                 dock: { l: "Dock", d: "At the bottom", p: "docks", t: "bool" },
                 dockStyle: { l: "Dock style", p: "docks", t: "choice", ch: styles },
@@ -33571,8 +33809,20 @@ in
                   new_optimizations = true,
                   xray = true,
               },
+              -- A soft shadow under windows, so they sit above the wallpaper and each
+              -- other, like on macOS or GNOME. It's also how you tell which window
+              -- has focus, since there are no borders (border_size = 0): the focused
+              -- one has a deeper shadow than the rest (color_inactive). Colors are
+              -- 0xAARRGGBB, so the first two digits set how dark: 0x50 is about 31%,
+              -- 0x22 about 13%. range = how far it spreads (px); offset nudges it down
+              -- a little, as if lit from above. Fullscreen windows don't get one.
               shadow = {
-                  enabled = false,
+                  enabled = true,
+                  range = 22,
+                  render_power = 3,
+                  offset = { 0, 4 },
+                  color = 0x50000000,
+                  color_inactive = 0x22000000,
               },
           },
       })
@@ -33643,25 +33893,25 @@ in
               no_hardware_cursors = true,
           },
       })
-      -- anims here
-      -- Define curves first
+      -- ── Animations ──
+      -- The curves first: the animations below use them by name.
+      -- sharp: a strong ease-out (starts fast, settles gently), close to easeOutQuint
       hl.curve("sharp", { type = "bezier", points = { {0.16, 1}, {0.3, 1} } })
-      hl.curve("snappy", { type = "bezier", points = { {0.05, 0.9}, {0.1, 1} } })
       hl.curve("linear", { type = "bezier", points = { {0, 0}, {1, 1} } })
+      -- calm: a spring, so windows move like objects with weight. When one is moved
+      -- again mid-way (a retile while it's still opening, say), it carries on from
+      -- where it is at the speed it has, instead of restarting the curve.
+      -- Damping just under critical (2 x sqrt(stiffness x mass) = 26.8 here) leaves
+      -- the faintest settle and no visible bounce. More damping: no settle at all;
+      -- less: a bounce. More stiffness: quicker. (Hyprland's own default spring is
+      -- stiffness 238, damping 24.2: a little bouncier.)
+      hl.curve("calm", { type = "spring", mass = 1, stiffness = 180, damping = 25 })
 
-      -- Then reference them by leaf
-      hl.animation({ leaf = "windows", enabled = true, speed = 2, bezier = "snappy", style = "popin 90%" })
-      hl.animation({ leaf = "windowsOut", enabled = true, speed = 1.6, bezier = "sharp", style = "popin 90%" })
-      hl.animation({ leaf = "border", enabled = true, speed = 3, bezier = "linear" })
-      hl.animation({ leaf = "fade", enabled = true, speed = 2, bezier = "sharp" })
-      -- slidevert: workspaces slide up and down (the next one comes up from below), to
-      -- match Super + Shift + Up / Down and the workspaces dock
-      hl.animation({ leaf = "workspaces", enabled = true, speed = 2.2, bezier = "snappy", style = "slidevert" })
-      hl.animation({ leaf = "layers", enabled = true, speed = 1.6, bezier = "sharp" })
-      hl.bind("Caps_Lock", hl.dsp.exec_cmd("sleep 0.1 && ~/.config/hypr/scripts/capslock.sh"))
+      -- Then the animations that use them: hyprAnims in home.nix (what each one is,
+      -- and why, is written there; the shell scales the same list)
+      ${hyprAnimsLua}
 
-      -- Try using the shorthand variant if the full word is being ignored
-
+      -- Super + J / K: the workspace before / after
       hl.bind("SUPER + J", hl.dsp.focus({ workspace = "-1" }))
       hl.bind("SUPER + K", hl.dsp.focus({ workspace = "+1" }))
 
@@ -33688,9 +33938,6 @@ in
       hl.bind("SUPER + up", focusAndBringMouse("up"))
       hl.bind("SUPER + down", focusAndBringMouse("down"))
 
-
-      -- Trigger the rofi power menu
-
       hl.bind("SUPER + Return", hl.dsp.exec_cmd("uwsm app -- kitty"))
 
       hl.bind("SUPER + Q", hl.dsp.window.close())
@@ -33700,13 +33947,8 @@ in
       -- Super + I: the shell's Settings window (Quickshell's SettingsWindow.qml), open / closed
       hl.bind("SUPER + I", hl.dsp.exec_cmd("quickshell ipc call settings toggle"))
 
-
-      -- Captures the entire screen and copies it directly to your clipboard
-      -- Pressing Print captures the entire screen straight to your clipboard
-
-
-      -- True fullscreen (Hides waybar and gaps)
-
+      -- Super + F: fill the screen but keep the bar (maximized); Super + Shift + F:
+      -- true fullscreen, over the bar and without gaps
       hl.bind("SUPER + F", hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle" }))
       hl.bind("SUPER + SHIFT + F", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
       hl.bind("SUPER + V", hl.dsp.window.float())
@@ -33893,11 +34135,17 @@ in
 
       hl.bind("SUPER + mouse:273", hl.dsp.window.resize(), { mouse = true })
 
-      -- TODO: manual review: blurls = "waybar"
-
       -- Autostart: nothing here anymore. Everything that used to start here is a
       -- systemd user service in home.nix (awww, playerctld,
       -- hyprpolkitagent, quickshell, music-player), started by uwsm's graphical-session.target.
+
+      -- "Windows follow the shell" (the shell's Settings → Animations): window corners
+      -- as round as the shell's, and these animations at its Animation speed (0: off).
+      -- The shell (HyprLook.qml) writes this file and applies it right away; here it
+      -- comes back at every start and reload. Not there, or empty (the switch off):
+      -- nothing changes, and the values above are what you get. Before HyprMod's file,
+      -- so what you save in HyprMod still wins.
+      pcall(dofile, os.getenv("HOME") .. "/.local/state/quickshell/hyprlook.lua")
 
       -- HyprMod (the Hyprland settings app): what you save in it goes in
       -- ~/.config/hypr/hyprland-gui.lua, loaded here, at the end, so it wins over
