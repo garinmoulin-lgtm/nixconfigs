@@ -4219,6 +4219,123 @@ in
                                         font.weight: 600
                                         text: media.player ? fmt(media.player.position) + "/" + fmt(media.player.length) : ""
                                     }
+
+                                    // ── The music's own volume ──
+                                    // The player's volume (over MPRIS), not the system's: turning it
+                                    // down here only quiets the music, and the volume widget still
+                                    // sets everything. Only there when the player has a volume it
+                                    // lets you set (mpv, Spotify and most browsers do) and the
+                                    // option is on (Edit desktop → Music player → Volume slider).
+                                    Row {
+                                        id: musicVol
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        topPadding: 6
+                                        spacing: 8
+                                        visible: Settings.opt("music", "volume") && !!media.player && media.player.volumeSupported
+
+                                        readonly property real level: media.player ? media.player.volume : 0
+                                        readonly property bool silent: level <= 0
+                                        // the level before muting, to go back to (MPRIS has no mute of
+                                        // its own, so muting is just a volume of 0)
+                                        property real before: 1
+                                        function set(v) {
+                                            if (media.player && media.player.canControl)
+                                                media.player.volume = Math.max(0, Math.min(1, v));
+                                        }
+
+                                        // Scrolling anywhere on the row: 5% a notch, in whole steps of 5.
+                                        // A touchpad scrolls in smaller amounts, so those add up until
+                                        // they make a notch (like the volume widget's wheel).
+                                        property real wheelSum: 0
+                                        WheelHandler {
+                                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                            onWheel: event => {
+                                                musicVol.wheelSum += event.angleDelta.y / 120;
+                                                const notches = musicVol.wheelSum > 0 ? Math.floor(musicVol.wheelSum) : Math.ceil(musicVol.wheelSum);
+                                                if (notches === 0)
+                                                    return;
+                                                musicVol.wheelSum -= notches;
+                                                musicVol.set((Math.round(musicVol.level * 20) + notches) / 20);
+                                            }
+                                        }
+
+                                        // mute / unmute the music (back to where it was)
+                                        IconButton {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            icon: musicVol.silent ? "music_off" : "music_note"
+                                            iconColor: musicVol.silent ? Theme.red : Theme.text
+                                            tip: musicVol.silent ? "Unmute the music" : "Mute the music"
+                                            onClicked: {
+                                                if (!musicVol.silent) {
+                                                    musicVol.before = musicVol.level;
+                                                    musicVol.set(0);
+                                                } else {
+                                                    musicVol.set(musicVol.before > 0 ? musicVol.before : 1);
+                                                }
+                                            }
+                                        }
+
+                                        Slider {
+                                            id: musicVolSlider
+                                            // pointing hand over the whole slider, grab hand while dragging
+                                            HoverHandler {
+                                                cursorShape: musicVolSlider.pressed ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                                            }
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            padding: 8
+                                            width: 220
+                                            from: 0
+                                            to: 1                          // 1 = 100%
+                                            value: musicVol.level
+                                            onMoved: musicVol.set(value)
+
+                                            background: Rectangle {        // the track
+                                                x: musicVolSlider.leftPadding
+                                                y: musicVolSlider.topPadding + musicVolSlider.availableHeight / 2 - height / 2
+                                                implicitWidth: 200
+                                                implicitHeight: 4
+                                                width: musicVolSlider.availableWidth
+                                                height: implicitHeight
+                                                radius: 2
+                                                color: Theme.pill
+
+                                                Rectangle {                // the part that's on (cyan, like the volume widget)
+                                                    width: musicVolSlider.visualPosition * parent.width
+                                                    height: parent.height
+                                                    radius: 2
+                                                    color: musicVol.silent ? Theme.pillIcon : Theme.cyan
+                                                }
+                                            }
+
+                                            handle: Rectangle {            // the knob
+                                                x: musicVolSlider.leftPadding + musicVolSlider.visualPosition * (musicVolSlider.availableWidth - width)
+                                                y: musicVolSlider.topPadding + musicVolSlider.availableHeight / 2 - height / 2
+                                                implicitWidth: 12
+                                                implicitHeight: 12
+                                                radius: 6
+                                                color: musicVolSlider.pressed ? Theme.cyan : Theme.text
+                                            }
+                                        }
+
+                                        // the percentage, in a fixed width so the slider doesn't shift
+                                        // as the number gets shorter or longer
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: widestPct.advanceWidth
+                                            horizontalAlignment: Text.AlignRight
+                                            text: Math.round(musicVol.level * 100) + "%"
+                                            color: musicVol.silent ? Theme.pillIcon : Theme.text
+                                            font: widestPct.font
+                                            TextMetrics {
+                                                id: widestPct
+                                                text: "100%"
+                                                font.family: Theme.font
+                                                font.pixelSize: Theme.textSize * 0.9
+                                                font.letterSpacing: Theme.letterSpacing
+                                                font.weight: 600
+                                            }
+                                        }
+                                    }
                                 }
 
                                 // a thin line between now playing and the library
@@ -7289,7 +7406,7 @@ in
                                         return SysMon.gpu < 0 ? "--" : Math.round(SysMon.gpu) + "%";
                                     if (SysMon.cpuTemp < 0)
                                         return "--°";
-                                    return WeatherData.fahrenheit ? Math.round(SysMon.cpuTemp * 9 / 5 + 32) + "°F" : Math.round(SysMon.cpuTemp) + "°C";
+                                    return SysMon.degrees(SysMon.cpuTemp);
                                 }
                             }
 
@@ -7414,7 +7531,7 @@ in
                                                 }
                                                 Text {
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    text: Math.round(SysMon.temp(sysmon.selected)) + "°C"
+                                                    text: SysMon.degrees(SysMon.temp(sysmon.selected))
                                                     color: Theme.red
                                                     font.family: Theme.font
                                                     font.pixelSize: Theme.textSize * 0.9
@@ -8233,9 +8350,11 @@ in
                 ytdlpOptions: "",
                 downloadDir: "",
                 downloadName: "",
-                // system monitor: graph span (s), what the bar shows (temp, cpu, mem, gpu)
+                // system monitor: graph span (s), what the bar shows (temp, cpu, mem, gpu),
+                // and its temperatures' unit ("c" or "f"; separate from the weather's)
                 sysmonHistory: 60,
                 sysmonBar: "temp",
+                sysmonUnit: "c",
                 // the bar's widgets, in order (Edit desktop, or Settings → Bar → Widgets).
                 // Not on it: in the widget drawer.
                 barLeft: ["display", "settings", "music", "media"],
@@ -8311,7 +8430,8 @@ in
                 { key: "hideZero", label: "No 0", type: "bool", def: false }
             ] },
             { id: "sysmon", label: "System monitor", icon: "monitoring", side: "right", group: "Info", page: "sysmon", desc: "CPU, memory, temperature", both: true, opts: [
-                { key: "sysmonBar", label: "Shows", type: "choice", def: "temp", global: true, choices: [["temp", "CPU temp"], ["cpu", "CPU %"], ["mem", "Memory %"], ["gpu", "GPU %"]] }
+                { key: "sysmonBar", label: "Shows", type: "choice", def: "temp", global: true, choices: [["temp", "CPU temp"], ["cpu", "CPU %"], ["mem", "Memory %"], ["gpu", "GPU %"]] },
+                { key: "sysmonUnit", label: "Temperatures in", type: "choice", def: "c", global: true, choices: [["c", "°C"], ["f", "°F"]] }
             ] },
             { id: "netspeed", label: "Net speed", icon: "swap_vert", side: "right", group: "Info", page: "network", desc: "Down and up, each second", opts: [
                 { key: "show", label: "Shows", type: "choice", def: "both", choices: [["both", "Both"], ["down", "Down"], ["up", "Up"]] },
@@ -8325,7 +8445,10 @@ in
                 { key: "style", label: "As", type: "choice", def: "icons", choices: [["icons", "Icons"], ["dots", "Dots"]] }
             ] },
             // ── media ──
-            { id: "music", label: "Music player", icon: "album", side: "left", group: "Media", page: "media", desc: "Your music library" },
+            { id: "music", label: "Music player", icon: "album", side: "left", group: "Media", page: "media", desc: "Your music library", opts: [
+                // the music's own volume, under what's playing (only for players that have one)
+                { key: "volume", label: "Volume slider", type: "bool", def: true }
+            ] },
             { id: "media", label: "Media controls", icon: "skip_next", side: "left", group: "Media", page: "media", desc: "⏮ ⏯ ⏭ and what's playing", opts: [
                 { key: "title", label: "What's playing", type: "bool", def: true },
                 { key: "artist", label: "Artist", type: "bool", def: true },
@@ -8757,6 +8880,7 @@ in
                 property string downloadName: root.defaults.downloadName
                 property int sysmonHistory: root.defaults.sysmonHistory
                 property string sysmonBar: root.defaults.sysmonBar
+                property string sysmonUnit: root.defaults.sysmonUnit
                 property var barLeft: root.defaults.barLeft
                 property var barRight: root.defaults.barRight
                 property int barLayout: 0
@@ -12978,7 +13102,7 @@ in
     PanelItem {
         icon: "memory"
         text: Math.round(SysMon.cpu) + "%"
-        tip: SysMon.cpuTemp >= 0 ? Math.round(SysMon.cpuTemp) + " °C" : ""
+        tip: SysMon.cpuTemp >= 0 ? SysMon.degrees(SysMon.cpuTemp) : ""
     }
   '';
 
@@ -16895,6 +17019,22 @@ in
             }
         }
         SetSection {
+            title: "Temperatures"
+            SetRow {
+                // CPU and GPU, everywhere the system monitor shows them. Its own unit:
+                // the weather keeps whichever it has (Settings → Clock & weather).
+                label: "In"
+                SetChoice {
+                    options: [
+                        { id: "c", label: "°C" },
+                        { id: "f", label: "°F" }
+                    ]
+                    current: Settings.v.sysmonUnit
+                    onPicked: u => Settings.v.sysmonUnit = u
+                }
+            }
+        }
+        SetSection {
             title: "Graph"
             SetRow {
                 label: "Spans"
@@ -16913,7 +17053,7 @@ in
             SetRow {
                 label: "CPU"
                 Text {
-                    text: Math.round(SysMon.cpu) + "%" + (SysMon.cpuTemp >= 0 ? "  ·  " + Math.round(SysMon.cpuTemp) + " °C" : "")
+                    text: Math.round(SysMon.cpu) + "%" + (SysMon.cpuTemp >= 0 ? "  ·  " + SysMon.degrees(SysMon.cpuTemp) : "")
                     color: Theme.text
                     font.family: Theme.font
                     font.pixelSize: 13
@@ -16934,7 +17074,7 @@ in
                 visible: SysMon.gpu >= 0
                 label: "GPU"
                 Text {
-                    text: Math.round(SysMon.gpu) + "%" + (SysMon.gpuTemp >= 0 ? "  ·  " + Math.round(SysMon.gpuTemp) + " °C" : "")
+                    text: Math.round(SysMon.gpu) + "%" + (SysMon.gpuTemp >= 0 ? "  ·  " + SysMon.degrees(SysMon.gpuTemp) : "")
                     color: Theme.text
                     font.family: Theme.font
                     font.pixelSize: 13
@@ -18593,6 +18733,8 @@ in
             {"page": "power", "sub": "", "section": "Warnings", "label": "Critical at", "desc": "", "kind": "row", "keys": ""},
             {"page": "sysmon", "sub": "", "section": "Bar", "label": "Bar", "desc": "", "kind": "section", "keys": ""},
             {"page": "sysmon", "sub": "", "section": "Bar", "label": "Shows", "desc": "", "kind": "row", "keys": ""},
+            {"page": "sysmon", "sub": "", "section": "Temperatures", "label": "Temperatures", "desc": "", "kind": "section", "keys": ""},
+            {"page": "sysmon", "sub": "", "section": "Temperatures", "label": "In", "desc": "°C · °F", "kind": "row", "keys": ""},
             {"page": "sysmon", "sub": "", "section": "Graph", "label": "Graph", "desc": "", "kind": "section", "keys": ""},
             {"page": "sysmon", "sub": "", "section": "Graph", "label": "Spans", "desc": "", "kind": "row", "keys": ""},
             {"page": "sysmon", "sub": "", "section": "Now", "label": "Now", "desc": "", "kind": "section", "keys": ""},
@@ -27879,6 +28021,14 @@ in
             return true;
         }
 
+        // Temperatures are kept in °C and shown in the system monitor's own unit
+        // (Settings → System monitor → Temperatures), not the weather's, so the CPU can
+        // be in °C while the weather is in °F, or the other way round.
+        readonly property bool fahrenheit: Settings.v.sysmonUnit === "f"
+        function degrees(c) {
+            return fahrenheit ? Math.round(c * 9 / 5 + 32) + "°F" : Math.round(c) + "°C";
+        }
+
         // the temperature that goes with a component, -1 if it has none
         function temp(key) {
             return key === "cpu" ? cpuTemp : key === "gpu" ? gpuTemp : -1;
@@ -27890,7 +28040,7 @@ in
             case "cpu":
             case "gpu":
                 if (temp(key) >= 0)
-                    return Math.round(temp(key)) + "°C";
+                    return degrees(temp(key));
                 return key === "gpu" && gpuKind === "intel" ? "estimated" : "";
             case "mem":
                 return gib(memUsed) + " / " + gib(memTotal) + " GiB";
@@ -32909,7 +33059,7 @@ in
             { title: "Dock", keys: ["dock", "dockStyle", "dockGap", "dockIconSize", "dockSlotPad", "dockPadding", "dockCurve", "dockCorner", "dockHideDelay", "dockPreviewDelay", "dockStayUp", "dockTray", "dockMagnify", "dockFullscreen"] },
             { title: "Workspaces dock", keys: ["wsDock", "wsStyle", "wsGap", "wsCell", "wsIconSize", "wsMaxIcons", "wsPadding", "wsCurve", "wsCorner", "wsHideDelay", "wsFullscreen"] },
             { title: "Notifications and sound", keys: ["dnd", "toastSeconds", "toastMax", "notifSounds", "uiSounds", "osd", "osdSound"] },
-            { title: "Clock, battery, system monitor", keys: ["clock24", "clockDate", "batteryLow", "batteryCritical", "sysmonHistory", "sysmonBar"] },
+            { title: "Clock, battery, system monitor", keys: ["clock24", "clockDate", "batteryLow", "batteryCritical", "sysmonHistory", "sysmonBar", "sysmonUnit"] },
             { title: "Music", keys: ["musicDir", "ytdlpOptions", "downloadDir", "downloadName"] }
         ]
         readonly property var meta: ({
@@ -33001,6 +33151,7 @@ in
                 batteryCritical: { l: "Battery critical at", p: "power", t: "number", from: 1, to: 25, unit: "%" },
                 sysmonHistory: { l: "Graph spans", p: "sysmon", t: "number", from: 20, to: 600, step: 10, unit: " s" },
                 sysmonBar: { l: "System monitor shows", p: "sysmon", t: "choice", ch: [["temp", "CPU temp"], ["cpu", "CPU %"], ["mem", "Memory %"], ["gpu", "GPU %"]] },
+                sysmonUnit: { l: "System monitor temperatures", d: "CPU and GPU; separate from the weather's unit", p: "sysmon", t: "choice", ch: [["c", "°C"], ["f", "°F"]] },
                 musicDir: { l: "Music folder", d: "Empty: ~/Music", p: "media", t: "text", hint: "~/Music" },
                 ytdlpOptions: { l: "yt-dlp's options", d: "Downloading songs (empty: best audio as FLAC, with its cover and tags)", p: "media", t: "text", hint: "-f bestaudio --extract-audio …", mono: true, wide: true },
                 downloadDir: { l: "Download to", d: "Empty: the music folder", p: "media", t: "text", hint: "~/Music" },
